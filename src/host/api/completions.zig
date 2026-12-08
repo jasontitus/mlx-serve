@@ -68,9 +68,11 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
 const formatChatUsage = @import("format.zig").formatChatUsage;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
+const formatTimingsObject = @import("format.zig").formatTimingsObject;
 const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const formatCompletionsLogprobs = @import("logprobs.zig").formatCompletionsLogprobs;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
+const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
 
 /// The vocabulary a request's token ids index. An embedded engine's stub config keeps the
 /// default vocab; its ids are the engine's, and an id past its vocab aborts inside llama.cpp.
@@ -700,33 +702,11 @@ fn handleStreamingCompletion(
 
     if (!client_gone) {
         const final_lp = (try lps.take()) orelse "null";
-        const final_chunk = try std.fmt.allocPrint(allocator,
-            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":"","logprobs":{s},"finish_reason":"{s}"{s}}}]}}
-        , .{ cmpl_id, created_ts, model_name, final_lp, finish_reason, finishDetailsField(finish_reason, ts.finish_details) });
-        defer allocator.free(final_chunk);
-
-        logHttpSseData(final_chunk);
-        try stream.writeAllNoFlush("data: ");
-        try stream.writeAllNoFlush(final_chunk);
-        try stream.writeAllNoFlush("\n\n");
-
-        // Usage rides its own empty-choices chunk (OpenAI's stream_options
-        // shape) — never the finish chunk, so the ending is stated once.
-        if (include_usage) {
-            const usage_obj = try formatChatUsage(allocator, total_prompt, ts.completion_tokens, ts.cached_tokens, "");
-            defer allocator.free(usage_obj);
-            const usage_chunk = try std.fmt.allocPrint(allocator,
-                \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[],"usage":{s}}}
-            , .{ cmpl_id, created_ts, model_name, usage_obj });
-            defer allocator.free(usage_chunk);
-            logHttpSseData(usage_chunk);
-            try stream.writeAllNoFlush("data: ");
-            try stream.writeAllNoFlush(usage_chunk);
-            try stream.writeAllNoFlush("\n\n");
-        }
-
-        logHttpSseData("[DONE]");
-        try stream.writeAll("data: [DONE]\n\n");
+        const usage_obj: ?[]u8 = if (include_usage) try formatChatUsage(allocator, total_prompt, ts.completion_tokens, ts.cached_tokens, "") else null;
+        defer if (usage_obj) |u| allocator.free(u);
+        const timings = try formatTimingsObject(allocator, total_prompt, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns, 0);
+        defer allocator.free(timings);
+        try sendCompletionTail(stream, allocator, .{ .id = cmpl_id, .created = created_ts, .model = model_name }, .{ .reason = finish_reason, .details = finishDetailsField(finish_reason, ts.finish_details), .logprobs = final_lp }, usage_obj, timings);
     }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
@@ -735,6 +715,43 @@ fn handleStreamingCompletion(
     log.info("  <- {d}+{d} tokens streamed ({d}ms) [{s}] [{s}]\n", .{
         total_prompt, ts.completion_tokens, elapsed_ms, perf, finish_reason,
     });
+}
+
+/// The stream's end: the finish chunk, the usage chunk when `usage_obj` is set (OpenAI's stream_options shape:
+/// never the finish chunk, so the ending is stated once), then `[DONE]`. Timings ship once, as chat's do: on the
+/// usage chunk when one follows, else on the finish chunk.
+fn sendCompletionTail(
+    stream: *Conn,
+    allocator: std.mem.Allocator,
+    head: struct { id: i64, created: i64, model: []const u8 },
+    finish: struct { reason: []const u8, details: []const u8 = "", logprobs: []const u8 = "null" },
+    usage_obj: ?[]const u8,
+    timings: []const u8,
+) !void {
+    const timings_sep: []const u8 = if (timings.len > 0) ",\"timings\":" else "";
+    const finish_timings: [2][]const u8 = if (usage_obj == null) .{ timings_sep, timings } else .{ "", "" };
+    const final_chunk = try std.fmt.allocPrint(allocator,
+        \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":"","logprobs":{s},"finish_reason":"{s}"{s}}}]{s}{s}}}
+    , .{ head.id, head.created, head.model, finish.logprobs, finish.reason, finish.details, finish_timings[0], finish_timings[1] });
+    defer allocator.free(final_chunk);
+    logHttpSseData(final_chunk);
+    try stream.writeAllNoFlush("data: ");
+    try stream.writeAllNoFlush(final_chunk);
+    try stream.writeAllNoFlush("\n\n");
+
+    if (usage_obj) |usage| {
+        const usage_chunk = try std.fmt.allocPrint(allocator,
+            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[],"usage":{s}{s}{s}}}
+        , .{ head.id, head.created, head.model, usage, timings_sep, timings });
+        defer allocator.free(usage_chunk);
+        logHttpSseData(usage_chunk);
+        try stream.writeAllNoFlush("data: ");
+        try stream.writeAllNoFlush(usage_chunk);
+        try stream.writeAllNoFlush("\n\n");
+    }
+
+    logHttpSseData("[DONE]");
+    try stream.writeAll("data: [DONE]\n\n");
 }
 
 // ── tests ──
@@ -828,5 +845,31 @@ test "nChoicesRejectReason: n>1 earns an honest 400, single-choice spellings pas
         defer parsed.deinit();
         const reason = nChoicesRejectReason(parsed.value.object);
         try std.testing.expectEqual(case.rejected, reason != null);
+    }
+}
+
+test "a completions stream's timings ride the finish chunk without include_usage, and only the usage chunk with it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const timings = try formatTimingsObject(a, 1000, 0, 50, 2 * std.time.ns_per_s, std.time.ns_per_s, 0);
+    const usage = try formatChatUsage(a, 1000, 50, 0, "");
+    for ([_]?[]const u8{ null, usage }) |u| {
+        const raw = try capture(a, struct {
+            fn run(conn: *Conn, al: std.mem.Allocator, usage_obj: ?[]const u8, t: []const u8) !void {
+                try sendCompletionTail(conn, al, .{ .id = 1, .created = 2, .model = "m" }, .{ .reason = "stop" }, usage_obj, t);
+            }
+        }.run, .{ a, u, timings });
+        var events: std.ArrayList(std.json.Value) = .empty;
+        var it = std.mem.tokenizeSequence(u8, raw, "\n\n");
+        while (it.next()) |ev| if (!std.mem.eql(u8, ev, "data: [DONE]")) {
+            try events.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, ev["data: ".len..], .{}));
+        };
+        try std.testing.expectEqual(@as(usize, if (u == null) 1 else 2), events.items.len);
+        try std.testing.expectEqualStrings("stop", events.items[0].object.get("choices").?.array.items[0].object.get("finish_reason").?.string);
+        const last = events.items[events.items.len - 1].object;
+        const t = last.get("timings") orelse return error.TestNoServerTimings;
+        try std.testing.expectEqual(@as(f64, 50), t.object.get("predicted_per_second").?.float);
+        if (u != null) try std.testing.expect(events.items[0].object.get("timings") == null and last.get("choices").?.array.items.len == 0);
     }
 }

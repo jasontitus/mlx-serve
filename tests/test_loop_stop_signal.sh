@@ -172,7 +172,7 @@ grep -c '"finish_details":{"type":"repetition_loop"}' "$LOG.rawcmpl" > "$LOG.cmp
 [ "$(cat "$LOG.cmplstream")" -ge 1 ]; check "the completions final chunk carries finish_details" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 python3 - "$LOG.rawcmpl" <<'PY' > "$LOG.cmplusage"
 import json, sys
-usage_ok, finish = None, None
+usage_ok, finish, timings = None, None, None
 for line in open(sys.argv[1]):
     if not line.startswith("data: ") or line.strip() == "data: [DONE]":
         continue
@@ -180,11 +180,15 @@ for line in open(sys.argv[1]):
     for ch in c.get("choices", []):
         if ch.get("finish_reason") is not None:
             finish = ch["finish_reason"]
+            t = c.get("timings") or {}
+            timings = t.get("predicted_n", 0) > 0 and "prompt_ms" in t
     if isinstance(c.get("usage"), dict) and "prompt_tokens" in c["usage"]:
         usage_ok = (c.get("choices") == [])
 print("usage_choices_empty", usage_ok)
 print("finish_reason", finish)
+print("finish_timings", timings)
 PY
+grep -q "^finish_timings True$" "$LOG.cmplusage"; check "the completions finish chunk carries server timings" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 grep -q "^usage_choices_empty True$" "$LOG.cmplusage"; check "the completions usage chunk ships \"choices\":[]" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 grep -q "^finish_reason stop$" "$LOG.cmplusage"; check "streaming completions finish_reason is \"stop\"" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 

@@ -3201,8 +3201,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             try parseMiniCpmVision(&config, root);
         }
     } else if (std.mem.eql(u8, model_type, "qwen4_exp") or
-        std.mem.eql(u8, model_type, "qwen4_exp_text"))
+        std.mem.eql(u8, model_type, "qwen4_exp_text") or
+        std.mem.eql(u8, model_type, "qwen4_moe") or
+        std.mem.eql(u8, model_type, "qwen4_moe_text"))
     {
+        // Qwen4 (qwen4_moe) is the same reference model; only its config defaults differ.
+        const qwen4_moe = std.mem.startsWith(u8, model_type, "qwen4_moe");
         config.model_type = "qwen4_exp";
         config.weight_prefix = "language_model.model";
         config.norm_has_offset = false;
@@ -3253,6 +3257,15 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         if (try qwen4ConfigU32(cfg_obj, "make_ngram_vocab_size_divisible_by")) |v| config.ngram_vocab_divisor = v;
         if (try qwen4ConfigU64(cfg_obj, "seed")) |v| config.ngram_seed = v;
         if (try qwen4ConfigU32(cfg_obj, "split_ngram_parts")) |v| config.split_ngram_parts = v;
+        if (qwen4_moe) {
+            // Qwen4MoeConfig's defaults: an omitted key means QSA, not dense attention.
+            config.indexer_n_heads = 4;
+            config.indexer_head_dim = 256;
+            config.indexer_budget = 2048;
+            config.indexer_compress_ratio = 4;
+        }
+        // The indexer forward reads ONE shared key head.
+        if (try qwen4ConfigU32(cfg_obj, "indexer_kv_heads")) |v| if (v != 1) return error.InvalidQwen4Indexer;
         if (try qwen4ConfigU32(cfg_obj, "indexer_n_heads")) |v| config.indexer_n_heads = v;
         if (try qwen4ConfigU32(cfg_obj, "indexer_head_dim")) |v| config.indexer_head_dim = v;
         if (try qwen4ConfigU32(cfg_obj, "indexer_budget")) |v| config.indexer_budget = v;
@@ -10196,6 +10209,56 @@ test "parseConfigFromJson: qwen4_exp (Qwen3.8-Flash-Next) reads the hyper-connec
     try testing.expectEqual(@as(f32, 0.25), c.partial_rotary_factor);
     try testing.expectEqual(@as(f32, 10000000.0), c.rope_theta);
     try testing.expect(!c.qwen_vision and !c.has_vision);
+}
+
+test "parseConfigFromJson: qwen4_moe (Qwen4-35B-A3B) serves on the qwen4_exp arch" {
+    const json =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","eos_token_id":[248046,248044],
+        \\ "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,
+        \\ "full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ple_embed_dim":2048,"ple_conv_kernel_size":4,
+        \\ "ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,
+        \\ "indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\ "linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\ "eos_token_id":248044,"vocab_size":248320,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid",
+        \\ "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}},
+        \\ "quantization":{"group_size":64,"bits":4,"mode":"affine"}}
+    ;
+    const c = try parseConfigFromJson(testing.allocator, json);
+    try testing.expect(c.isQwen4());
+    try testing.expectEqualStrings("qwen4_exp", c.model_type);
+    try testing.expectEqual(@as(u32, 256), c.hc_lowrank);
+    try testing.expectEqual(@as(i32, 1), c.ple_layer_idx);
+    try testing.expectEqual(@as(u32, 2048), c.ple_embed_dim);
+    try testing.expectEqual(@as(u32, 128), c.indexer_head_dim);
+    try testing.expectEqual(@as(u32, 512), c.ngram_vocab_divisor);
+    try testing.expectEqual(@as(u64, 10000000), c.ngram_vocab_base);
+    try testing.expectEqual(@as(u32, 8), c.num_experts_per_tok);
+    try testing.expectEqual(@as(u32, 248044), c.ngram_eos);
+}
+
+test "parseConfigFromJson: qwen4_moe without indexer keys takes the reference's QSA defaults, never dense" {
+    const json =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,"full_attention_interval":4,
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"ple_layer_ids":[2],
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"eos_token_id":248044,"vocab_size":248320}
+    ;
+    const c = try parseConfigFromJson(testing.allocator, json);
+    try testing.expect(c.isQwen4());
+    try testing.expectEqual(@as(u32, 4), c.indexer_n_heads);
+    try testing.expectEqual(@as(u32, 256), c.indexer_head_dim);
+    try testing.expectEqual(@as(u32, 2048), c.indexer_budget);
+    try testing.expectEqual(@as(u32, 4), c.indexer_compress_ratio);
+}
+
+test "parseConfigFromJson: qwen4 refuses an indexer with more than one kv head" {
+    const json =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,"full_attention_interval":4,
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"ple_layer_ids":[2],"indexer_kv_heads":2,
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"eos_token_id":248044,"vocab_size":248320}
+    ;
+    try testing.expectError(error.InvalidQwen4Indexer, parseConfigFromJson(testing.allocator, json));
 }
 
 test "parseConfigFromJson: qwen4_exp with vision_config reads the Qwen3-VL tower, M-RoPE and vision token ids" {

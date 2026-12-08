@@ -42,6 +42,7 @@ const supported_model_types = [_][]const u8{
     "qwen3_5_moe_text", "qwen3_moe",
     "qwen3_moe_text",   "qwen3_next",
     "qwen4_exp", "qwen4_exp_text", // Qwen3.8-Flash-Next (GDN + QSA + n-gram PLE MoE)
+    "qwen4_moe", "qwen4_moe_text", // Qwen4-35B-A3B: the same arch, parsed as qwen4_exp
     "llama",     "mistral",
     "lfm2",       "lfm2_vl", "lfm2_moe", // any other "lfm2*" passes by prefix, as model.zig parses it
     "nemotron_h",

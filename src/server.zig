@@ -11015,9 +11015,17 @@ fn handleStreamingCompletion(
 
     if (!client_gone) {
         const final_lp = (try lps.take()) orelse "null";
+        // Server timings ride the finish chunk, as on chat: a client cannot time our stream.
+        const timings_obj = try formatTimingsObject(allocator, total_prompt, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns, 0);
+        defer allocator.free(timings_obj);
+        const timings_tail = if (timings_obj.len > 0)
+            try std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{timings_obj})
+        else
+            try allocator.alloc(u8, 0);
+        defer allocator.free(timings_tail);
         const final_chunk = try std.fmt.allocPrint(allocator,
-            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":"","logprobs":{s},"finish_reason":"{s}"{s}}}]}}
-        , .{ cmpl_id, created_ts, model_name, final_lp, finish_reason, finishDetailsField(finish_reason, ts.finish_details) });
+            \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":"","logprobs":{s},"finish_reason":"{s}"{s}}}]{s}}}
+        , .{ cmpl_id, created_ts, model_name, final_lp, finish_reason, finishDetailsField(finish_reason, ts.finish_details), timings_tail });
         defer allocator.free(final_chunk);
 
         logHttpSseData(final_chunk);

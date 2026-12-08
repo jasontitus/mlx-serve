@@ -74,12 +74,6 @@ class ServerManager: ObservableObject {
     @Published var batching: BatchingInfo?
     /// The Thunderbolt cluster this server hosts, from `/props`; nil when it hosts none.
     @Published var cluster: ClusterInfo?
-    /// Live throughput, nil when the server runs without `--metrics`.
-    @Published var throughput: ThroughputSnapshot?
-    /// Live decode / prefill tok/s, derived from the gauge delta between the
-    /// last two polls.
-    @Published var decodeTPSNow: Double?
-    @Published var prefillTPSNow: Double?
     @Published var port: UInt16 = 11234
     @Published var currentModelPath: String = ""
     @Published var lastError: String = ""
@@ -89,6 +83,12 @@ class ServerManager: ObservableObject {
     private var healthTask: Task<Void, Never>?
     private var pollSource: DispatchSourceTimer?
     let api = APIClient()
+    /// What this server serves, counted day by day for the dashboard: polled for as long as the process runs. The one
+    /// reader of `/metrics.json`: the tray and the chat window's strip both show its rates.
+    private(set) lazy var usage = UsageTracker { [weak self] in
+        guard let self else { return nil }
+        return try? await self.api.fetchThroughput(port: self.port)
+    }
     /// True while the tray popover is on screen. Drives the live /props
     /// ticker — when the popover is closed there's nothing to render, so we
     /// stop polling entirely instead of burning 3 s ticks in the background.
@@ -112,6 +112,16 @@ class ServerManager: ObservableObject {
     /// Settings UI compares this against the current options to decide whether
     /// the restart banner should appear.
     @Published var lastLaunchedOptions: ServerOptions?
+
+    /// What the last launch ran, replayed as is when a crash is restarted.
+    private var lastLaunchArgs: [String] = []
+    /// When the server last became `.running`: a load's own time is not uptime.
+    private var runningSince = Date()
+    private var crashRestart = CrashRestartPolicy()
+    private var restartTask: Task<Void, Never>?
+    var restartPending: Bool { restartTask != nil }
+    /// Read at each exit, so the Settings toggle applies to the server already running.
+    var restartOnCrash: () -> Bool = { ServerOptions.load().restartOnCrash }
 
     var baseURL: String { "http://localhost:\(port)" }
 
@@ -137,6 +147,7 @@ class ServerManager: ObservableObject {
 
     func start(modelPath: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
 
         let resolvedModel = Self.launchModelPath(modelPath)
         currentModelPath = resolvedModel
@@ -199,6 +210,7 @@ class ServerManager: ObservableObject {
     /// chat + image + audio + video under one memory budget.
     func startHeadless(modelsDir: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
         currentModelPath = ""
         // `modelsDir` is the caller's primary root; the rest of the library's
         // folders ride along so a headless boot discovers everything the picker
@@ -212,7 +224,8 @@ class ServerManager: ObservableObject {
     /// Shared process launch for `start` / `startHeadless`. `args` already
     /// carries `--model`/`--model-dir`; this wires the env, stderr capture,
     /// termination handler, and health polling.
-    private func launch(args: [String], options: ServerOptions) {
+    private func launch(args: [String], options: ServerOptions, logPreface: String = "") {
+        lastLaunchArgs = args
         do { try GenerationDefaultsFile.migrate(options) }
         catch {
             lastError = "Could not save generation defaults: \(error.localizedDescription)"
@@ -221,6 +234,7 @@ class ServerManager: ObservableObject {
         }
         port = options.port
         api.host = options.host
+        APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         status = .starting
         lastError = ""
         clearServerLog()
@@ -243,12 +257,14 @@ class ServerManager: ObservableObject {
         proc.arguments = args
         lastLaunchedOptions = options
 
-        proc.environment = Self.launchEnvironment()
+        var environment = Self.launchEnvironment()
+        environment[AgentConfigs.keyEnv] = APIClient.localKey.isEmpty ? nil : APIClient.localKey
+        proc.environment = environment
 
         // Echo the launch command at the top of the log (the buffer was just
         // cleared, so this lands above the server's own first line). Lets the
         // user see and reproduce the exact invocation.
-        logBuffer.append(Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
+        logBuffer.append(logPreface + Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
 
         // Capture stderr to show errors in the UI
         let errPipe = Pipe()
@@ -257,7 +273,8 @@ class ServerManager: ObservableObject {
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty { handle.readabilityHandler = nil; return }  // EOF: see ProcessRegistry.capture
+            guard let str = String(data: data, encoding: .utf8) else { return }
             // Pure off-main append. No `Task @MainActor`, no `DispatchQueue.main`,
             // no `@Published` publish — none of which the inference path can
             // afford. The log views poll `currentServerLogSnapshot()` on their
@@ -276,6 +293,7 @@ class ServerManager: ObservableObject {
             process = proc
             startHealthPolling()
             startLoadProgressPolling()
+            usage.start()
         } catch {
             status = .error(error.localizedDescription)
             lastError = error.localizedDescription
@@ -300,9 +318,11 @@ class ServerManager: ObservableObject {
     private var quitObserver: NSObjectProtocol?
 
     func stop() {
+        cancelCrashRestart()
         pollSource?.cancel()
         pollSource = nil
         stopLoadProgressPolling()
+        usage.stop()
         healthTask?.cancel()
         healthTask = nil
         healthTimer?.invalidate()
@@ -336,9 +356,6 @@ class ServerManager: ObservableObject {
         memoryInfo = nil
         specCost = nil
         batching = nil
-        throughput = nil
-        decodeTPSNow = nil
-        prefillTPSNow = nil
     }
 
     /// Distill a crashed server's stderr tail into one human-meaningful line for
@@ -396,10 +413,11 @@ class ServerManager: ObservableObject {
             || (log.contains("[METAL]") && log.localizedCaseInsensitiveContains("Insufficient Memory"))
     }
 
-    private func handleTermination(exitCode: Int32) {
+    func handleTermination(exitCode: Int32) {
         pollSource?.cancel()
         pollSource = nil
         stopLoadProgressPolling()
+        usage.stop()
         healthTask?.cancel()
         healthTask = nil
         healthTimer?.invalidate()
@@ -415,7 +433,12 @@ class ServerManager: ObservableObject {
         let shortErr = Self.summarizeCrash(errSnippet, exitCode: exitCode)
         let fullLog = errSnippet.isEmpty ? "(no stderr captured — exit code \(exitCode))" : errSnippet
 
-        if case .running = status {
+        if status == .running || status == .starting,
+           case .restart(let delay, let attempt) = crashRestart.onExit(
+               enabled: restartOnCrash(), wasRunning: status == .running, log: errSnippet,
+               uptime: Date().timeIntervalSince(runningSince)) {
+            scheduleCrashRestart(after: delay, attempt: attempt, exitCode: exitCode, reason: shortErr)
+        } else if case .running = status {
             status = .error("Exited unexpectedly")
             lastError = shortErr
             presentCrashAlert(title: L10n.text("mlx-serve exited unexpectedly"), log: fullLog, exitCode: exitCode)
@@ -426,6 +449,29 @@ class ServerManager: ObservableObject {
         } else {
             status = .stopped
         }
+    }
+
+    /// Relaunch with the dead process's own arguments after `delay`; Stop, Start and Quit cancel it.
+    private func scheduleCrashRestart(after delay: TimeInterval, attempt: Int, exitCode: Int32, reason: String) {
+        let tries = CrashRestartPolicy.delays.count
+        status = .error("Restarting after a crash")
+        lastError = L10n.format("Restarting after a crash (try %lld of %lld): %@", attempt, tries, reason)
+        if attempt == 1 { TaskNotifier.shared.notifyServerRestarting(reason: reason) }
+        // `launch` clears the log, so the exit that caused this rides at the top of the next one.
+        let preface = "[app] server exited (code \(exitCode)): \(reason)\n[app] restart \(attempt) of \(tries)\n"
+        let args = lastLaunchArgs, options = lastLaunchedOptions ?? ServerOptions()
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.restartTask = nil
+            self.launch(args: args, options: options, logPreface: preface)
+        }
+    }
+
+    private func cancelCrashRestart() {
+        restartTask?.cancel()
+        restartTask = nil
+        crashRestart.reset()
     }
 
     // MARK: - Server log (throttled)
@@ -600,6 +646,7 @@ class ServerManager: ObservableObject {
     private func transitionToRunning() {
         guard status != .running else { return }
         status = .running
+        runningSince = Date()
         // A `--model` launch gets here only once loaded; headless leaves the path empty.
         StartupModelChoice.recordLoaded(path: currentModelPath)
         Task { await self.refreshModels() }
@@ -645,19 +692,17 @@ class ServerManager: ObservableObject {
             memoryInfo = memory
             specCost = props.specCost
             batching = props.batching
-            cluster = props.cluster
+            noteCluster(props.cluster)
             await noteRegistryGeneration(props.registryGeneration)
-        }
-        if let snap = try? await api.fetchThroughput(port: port) {
-            if let prev = throughput {
-                decodeTPSNow = snap.decodeTPS(since: prev)
-                prefillTPSNow = snap.prefillTPS(since: prev)
-            }
-            throughput = snap
         }
         // `/v1/models` reads every model's config, so it is re-read only when
         // `registry_generation` says a load, unload or eviction (from any
         // client) has changed it.
+    }
+
+    /// Takes `/props`' pair state, stored only when it moved (as `noteLoadProgress`).
+    func noteCluster(_ reading: ClusterInfo?) {
+        if reading != cluster { cluster = reading }
     }
 
     private func noteRegistryGeneration(_ reported: UInt64?) async {
@@ -671,7 +716,7 @@ class ServerManager: ObservableObject {
     /// where the tray's `/props` ticker does not.
     func refreshPairState() async {
         guard status == .running, let props = try? await api.fetchProps(port: port) else { return }
-        cluster = props.cluster
+        noteCluster(props.cluster)
         await noteRegistryGeneration(props.registryGeneration)
     }
 
@@ -762,15 +807,21 @@ class ServerManager: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 if let p = try? await self.api.loadProgress(port: self.port), !Task.isCancelled {
-                    let ended = !self.loadProgress.isEmpty && p.isEmpty
-                    self.loadProgress = p
                     // Another client's load ended: the model list moved.
-                    if ended, self.loadsInFlight == 0, self.status == .running { await self.refreshModels() }
+                    if self.noteLoadProgress(p), self.loadsInFlight == 0, self.status == .running { await self.refreshModels() }
                 }
                 let loading = !self.loadProgress.isEmpty || self.loadsInFlight > 0
                 try? await Task.sleep(for: Self.loadProgressInterval(loading: loading))
             }
         }
+    }
+
+    /// Takes one reading of `/v1/load-progress`; true when the last load just ended. Stored only when it moved:
+    /// `@Published` announces every assignment, and `AppState` passes each one on to every view.
+    func noteLoadProgress(_ reading: [String: LoadProgress]) -> Bool {
+        let ended = !loadProgress.isEmpty && reading.isEmpty
+        if reading != loadProgress { loadProgress = reading }
+        return ended
     }
 
     private func stopLoadProgressPolling() {
@@ -965,8 +1016,13 @@ class ServerManager: ObservableObject {
     /// `nonisolated static` so version probing (`EngineVersions.probe`) can find
     /// it without touching `@MainActor` server state.
     /// The app's environment plus the bundled frameworks the engine loads its dylibs from.
-    nonisolated static func launchEnvironment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+    nonisolated static func launchEnvironment(process: [String: String] = ProcessInfo.processInfo.environment,
+                                              hubSetting: String = HubEndpointSetting.current) -> [String: String] {
+        var env = process
+        // The server's own pulls (`/api/pull`, `run`) must reach the hub the app uses: a Finder launch
+        // has no shell environment to inherit it from.
+        let hf = LoginShellEnv.huggingFaceEnvironment(process: env, hubSetting: hubSetting)
+        for name in ["HF_ENDPOINT", "HF_TOKEN"] { env[name] = hf[name] }
         if let frameworksPath = Bundle.main.privateFrameworksPath {
             let existing = env["DYLD_LIBRARY_PATH"] ?? ""
             env["DYLD_LIBRARY_PATH"] = existing.isEmpty ? frameworksPath : "\(frameworksPath):\(existing)"
@@ -983,19 +1039,19 @@ class ServerManager: ObservableObject {
                 return bundled
             }
         }
-        // 2. Development: zig-out/bin/mlx-serve relative to this source file's repo root
-        //    The Swift package lives in app/, so the repo root is one level up.
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // Services/
-            .deletingLastPathComponent() // MLXServe/
-            .deletingLastPathComponent() // Sources/
-            .deletingLastPathComponent() // app/
-            .path
-        let zigOut = (repoRoot as NSString).appendingPathComponent("zig-out/bin/mlx-serve")
-        if FileManager.default.fileExists(atPath: zigOut) {
-            return zigOut
+        // 2. Development: the checkout's own build.
+        if FileManager.default.fileExists(atPath: sourceBuildBinaryPath) {
+            return sourceBuildBinaryPath
         }
         return "mlx-serve"
+    }
+
+    /// `zig-out/bin/mlx-serve` at the checkout root, which sits four folders above this file
+    /// (app/Sources/MLXServe/Services/).
+    nonisolated static var sourceBuildBinaryPath: String {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return root.appendingPathComponent("zig-out/bin/mlx-serve").path
     }
 
     /// Note this never runs at app exit — a `@StateObject` is not deallocated

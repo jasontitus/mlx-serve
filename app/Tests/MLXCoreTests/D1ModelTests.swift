@@ -2,7 +2,7 @@ import XCTest
 @testable import MLXCore
 
 /// A D1 pack's root config.json says `lfm2_vl`, the same as a chat LFM2.5-VL; its `auto_map` names the card's own
-/// decision class, which is what makes it a decision model. Server twin: `model_discovery.isD1Root`.
+/// decision class, which is what makes it a decision model. Server twin: the d1 plugin's `claims`.
 final class D1ModelTests: XCTestCase {
 
     private func makeDir(config: String) throws -> (root: String, dir: String) {
@@ -31,6 +31,16 @@ final class D1ModelTests: XCTestCase {
         XCTAssertTrue(m.isSupportedArchitecture, "must not badge Unsupported")
         XCTAssertFalse(m.isChatPickable, "a decision model is not a chat model")
         XCTAssertTrue(isDecisionModelType(m.modelType), "gets the Decisions Use button")
+    }
+
+    func testTheLFM3CardsAreD1TooAndPlainLFM3StaysChat() throws {
+        for (cls, want) in [("modeling_d1_lfm3_vl.D1Model", "d1"), ("modeling_d1_lfm3_omni.D1Model", "d1"), ("modeling_lfm3.Model", "lfm3_vl")] {
+            let (root, dir) = try makeDir(config: #"{"model_type": "lfm3_vl", "auto_map": {"AutoModel": "\#(cls)"}}"#)
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let m = try XCTUnwrap(DownloadManager.makeLocalModels(
+                atDir: dir, displayName: "LiquidAI/d1-2B", idKey: "LiquidAI/d1-2B", source: .mlxServe).first)
+            XCTAssertEqual(m.modelType, want, cls)
+        }
     }
 
     func testAPlainLFM2VLPackStaysAChatModel() throws {

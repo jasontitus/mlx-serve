@@ -1,14 +1,15 @@
 #!/bin/bash
-# Integration tests for mlx-serve API endpoints.
-# Usage: ./tests/integration_test.sh [model_dir] [port]
+# integration_test.sh — 36 end-to-end API checks on one model (default gemma-4-e4b-it-8bit).
 #
-# Requires a model to be available. Defaults to gemma-4-e4b-it-8bit.
-# Builds ReleaseFast (SKIP_BUILD=1 skips), starts the server, runs tests, then kills it.
+#   ./tests/integration_test.sh [model_dir] [port]
+#
+# Builds ReleaseFast first (SKIP_BUILD=1 skips), starts the server, runs the checks, kills it.
 
 set -euo pipefail
 
 source "$(dirname "$0")/_lib_models.sh"
-MODEL_DIR="${1:-${MLX_SERVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit)}}"
+MODEL_DIR="${1:-${MLX_SERVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit || true)}}"
+[ -n "$MODEL_DIR" ] || { echo "SKIP: no gemma-4-e4b-it-8bit on this box (pass <model_dir> or set MLX_SERVE_TEST_MODEL)"; exit 0; }
 PORT="${2:-8095}"
 BASE="http://localhost:$PORT"
 BINARY="./zig-out/bin/mlx-serve"

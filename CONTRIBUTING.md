@@ -19,21 +19,26 @@ Open an issue with:
 ## Pull requests
 
 1. **Build and run it, or do not open a PR.** If you cannot compile and run on a real Mac, there is no PR.
-2. **Tests first.** A hermetic test at the bottom of the `.zig` file (`zig build test`, 6/6, 0 fail; `cd app && swift test` for Swift) and an integration script in `tests/` where the change is visible over HTTP. Red before green. Run them. Paste the result in the PR.
+2. **Tests first.** A hermetic test at the bottom of the `.zig` file (`zig build test`, 6/6, 0 fail; `cd app && swift test` for Swift) and an integration script in `tests/` where the change is visible over HTTP. Red before green. Run them. Paste the result in the PR. See `.agents/skills/verify/SKILL.md` for the diff-based build and test router.
 3. **Human testing is required.** Serve it, hit it with a client, repeat. Many times. A passing suite is the floor, not the proof. UI changes need screenshots of the result in the PR, before and after.
 4. **Draft while working, publish when ready.** Open as draft early so nobody duplicates you. Move to ready for review only when 1-3 are done.
 5. **Keep it simple.** One fix or feature per PR, smallest change that does the job, match surrounding style, no new plumbing to make something testable, no comments that restate code, no new dependencies. Read `CLAUDE.md` and the matching `docs/gotchas/*.md` before touching a subsystem. Read "Diff hygiene" below; a PR that fails it gets sent back before anyone reads the code.
-6. **Numbers name what they beat.** A perf claim is an llmprobe cell (`./tests/bench.sh`) against a named arm, same session, with the engagement line from the log. See `.claude/skills/bench/SKILL.md` and "Showing the numbers" below.
+6. **Numbers name what they beat.** A perf claim is an llmprobe cell (`./tests/bench.sh`) against a named arm, same session, with the engagement line from the log. See `.agents/skills/bench/SKILL.md` and "Showing the numbers" below.
 7. **Agents: use Claude** if you can. Any model is welcome, but the PR meets 1-6 regardless of who wrote it.
 8. **Dont break other hardware numbers** Try your best not to do harm for other M series chips, we maintain compatability with M1,2,3,4,5,6
 9. **Dont regress on other models** Sometimes when you tune a knob, it will detune somewhere else, make sure to cross check, download the other models and test them as well. (ex: Qwen 27b vs Qwen 9b) (within reason)
+10. **After you open PR, monitor it** We have a automated bot that reviews your code, setup a 5 minute monitor for code review, and fix issues it asks you, or comment if its incorrect, dont just close session and leave the PR hanging.
+11. **Follow all rules in AGENTS.md** especially the conventions section. Dont push un-tested AI slop. If you dont follow it, its declined.
+12. **New models** We dont aim to be a project that supports all models, just the good ones that score well. Do your research, look at benchmarks, old models that are outdated and perform worse than newer options are automatically declined. If you want to add support for a model that might not get approved, use our plugin system instead and add to https://github.com/CommunityServe/plugins
+13. **ALWAYS SELF REVIEW** spawn a subagent to review your own code, and apply those fixes before pushing.
+14. **Remember the Swift app** when adding new flags to the CLI, or new features, consider exposing it in the swift app as well if it makes sense...but not always.
 
 ## Showing the numbers
 
 A picture reads faster than a paragraph. Let it carry the PR, and keep the words to what it can't show.
 
 - **Draw the change.** A before/after in a fenced block, a few lines each: which dispatches, chunks or buffers exist on each side.
-- **Chart or table the claim.** One line per arm across context sizes or stream counts, every point labelled, machine and model in the caption; `tests/bench_chart.py` draws these from llmprobe reports (`.claude/skills/pr-charts/SKILL.md`). Exact numbers go in a table under it. `gh` can't attach images, so commit the PNG to a branch of your public fork and link its `raw.githubusercontent.com` URL.
+- **Chart or table the claim.** One line per arm across context sizes or stream counts, every point labelled, machine and model in the caption; `tests/bench_chart.py` draws these from llmprobe reports (`.agents/skills/pr-charts/SKILL.md`). Exact numbers go in a table under it. `gh` can't attach images, so commit the PNG to a branch of your public fork and link its `raw.githubusercontent.com` URL.
 - **One line of method under it:** chip, macOS, model, flags, runs per point, how a point is reduced (median), arm order.
 - **Lead with the cost** when the win is small or trades something away: how much, where it declines, which part you'd split out. Then let the reviewer decide.
 - **Keep the losses.** A context size that got slower stays on the chart and in the text.
@@ -41,7 +46,7 @@ A picture reads faster than a paragraph. Let it carry the PR, and keep the words
 Getting numbers worth charting:
 
 - **Arms from one binary.** An env switch that turns the change off is the best control, because it rules out build drift. Alternate the arms, then reverse the order (A B B A), in one boot.
-- **Too small to see end to end?** `MLX_SERVE_DECODE_FWD_UBENCH=N` times N forwards (`_S` sets the verify width, `_KV` the context) and logs GPU ms and ops per forward. A sub-1% change shows up there and nowhere else.
+- **Too small to see end to end?** `MLX_SERVE_DIAG=decode-fwd-ubench=N` times N forwards (`decode-fwd-ubench-s` sets the verify width, `decode-fwd-ubench-kv` the context) and logs GPU ms and ops per forward. A sub-1% change shows up there and nowhere else.
 - **Larger changes: run the agent eval.** A quant pack, sampler, acceptance mode, spec-decode or template change can keep tok/s and MMLU flat and still make an agent loop, quit early or build less. `tests/agent_eval/` runs a coding agent on a real task against each arm and grades what it built; put its per-label table in the PR, five runs per arm or more.
 - **Measure the noise before a quality claim.** Run the baseline twice. Greedy output under MTP typical acceptance, or beside a batching neighbor, is not byte-stable, so two identical runs already differ by some flipped answers and a few percent of tokens. A candidate differs only when it moves past that.
 - **Chart the head you ship.** Results from an earlier revision of the same PR say nothing about this one.

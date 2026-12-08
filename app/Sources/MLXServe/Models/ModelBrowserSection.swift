@@ -2,19 +2,22 @@ import Foundation
 
 /// The Model Browser's sidebar destinations.
 enum ModelBrowserSection: String, CaseIterable, Identifiable, Hashable {
-    /// Every curated Gemma 4 / Qwen 3.5-3.6 checkpoint, grouped by family and
-    /// explained in plain English — the friendly front door for someone who
-    /// has never picked a local model before. Lands first; Discover is the
-    /// power-user HuggingFace search.
+    /// Everything on this Mac that the tray picker can offer, grouped by source.
+    case myModels
+    /// Curated checkpoints grouped by family, with recommendations for this Mac.
     case recommended
     /// Search HuggingFace. On-disk models stay listed here, marked, never hidden.
     case discover
-    /// Everything on this Mac that the tray picker can offer, grouped by source.
-    case myModels
     /// The transfer queue: in-flight and failed downloads.
     case downloads
-    /// Media-gen model catalog (image/audio/video/music), grouped by modality.
+    /// Media-gen model catalog (image/audio/video/music/sound, and the recommended 3D model), grouped by modality.
     case media
+    /// Outside plugins: the catalog, installed ones with their switches, and agent install instructions.
+    case plugins
+
+    static func defaultSection(hasChatModels: Bool) -> ModelBrowserSection {
+        hasChatModels ? .myModels : .recommended
+    }
 
     var id: String { rawValue }
 
@@ -25,6 +28,7 @@ enum ModelBrowserSection: String, CaseIterable, Identifiable, Hashable {
         case .myModels:     return "My Models"
         case .downloads:    return "Downloads"
         case .media:        return "Media"
+        case .plugins:      return "Plugins"
         }
     }
 
@@ -35,6 +39,7 @@ enum ModelBrowserSection: String, CaseIterable, Identifiable, Hashable {
         case .myModels:     return "internaldrive"
         case .downloads:    return "arrow.down.circle"
         case .media:        return "photo.on.rectangle.angled"
+        case .plugins:      return "puzzlepiece.extension"
         }
     }
 
@@ -62,7 +67,7 @@ struct ModelBrowserBadgeCounts: Equatable {
     /// Downloading *or* failed — both want the user's attention, and both are
     /// what the Downloads pane lists.
     let activeDownloads: Int
-    /// Media (image/audio/video/music) bundles fully on disk.
+    /// Media bundles fully on disk: the ones the Media pane lists.
     let mediaReady: Int
 
     /// The live counts, from the two objects that hold them. ONE place, because
@@ -85,6 +90,7 @@ struct ModelBrowserBadgeCounts: Equatable {
         case .myModels:     n = myModels
         case .downloads:    n = activeDownloads
         case .media:        n = mediaReady
+        case .plugins:      return nil
         }
         return n > 0 ? "\(n)" : nil
     }
@@ -119,29 +125,48 @@ enum ModelRowAction: Equatable {
         case .downloading: return .downloading(progress: progress)
         case .failed:      return .failed(resumable: hasPartial)
         case .idle:        return .notDownloaded(resumable: hasPartial)
+        case .paused:      return .notDownloaded(resumable: true)
         }
     }
 }
 
-/// Feedback for the model the user picked with "Use".
+/// What a My Models row says about its model: the running server's row decides, the app's selection is the fallback.
 enum ModelUseState: Equatable {
-    /// Not the selected model — offer the Use button.
+    /// Not loaded — offer the Use button.
     case idle
-    /// Selected, and the server is up with it.
+    /// Loaded and serving.
     case inUse
-    /// Selected, and the server is coming up.
+    /// Being loaded.
     case loading
     /// Selected, but the server is stopped — it'll load on next start.
     case selected
 
-    /// `selected` is `appState.selectedModelPath == model.path`.
-    static func resolve(selected: Bool, serverStatus: ServerStatus) -> ModelUseState {
-        guard selected else { return .idle }
+    /// A running server's own row for `path` decides, whoever loaded the model; with no row the selection does.
+    static func resolve(path: String, selectedPath: String, serverStatus: ServerStatus, rows: [ModelInfo]) -> ModelUseState {
+        if serverStatus == .running, let served = servedRow(for: path, in: rows) {
+            if served.state == "loading" { return .loading }
+            guard served.loaded else { return .idle }
+            // One row covers every quant in a GGUF folder: the app's own pick among them is the one loaded.
+            let sibling = selectedPath != path && servedRow(for: selectedPath, in: [served]) != nil
+            return sibling ? .idle : .inUse
+        }
+        guard path == selectedPath else { return .idle }
         switch serverStatus {
         case .running:  return .inUse
         case .starting: return .loading
         case .stopped, .error: return .selected
         }
+    }
+
+    /// The local server's row for `path`. A GGUF quant's path is its FILE, in the repo folder the server names
+    /// or one sub-folder below it, so its parent then grandparent folder is asked, nearest first.
+    private static func servedRow(for path: String, in rows: [ModelInfo]) -> ModelInfo? {
+        let local = rows.filter { $0.lanPeer == nil && $0.provider == nil }
+        if let row = ModelSettingsApply.row(for: path, in: local) { return row }
+        guard path.lowercased().hasSuffix(".gguf") else { return nil }
+        let parent = (path as NSString).deletingLastPathComponent
+        return ModelSettingsApply.row(for: parent, in: local)
+            ?? ModelSettingsApply.row(for: (parent as NSString).deletingLastPathComponent, in: local)
     }
 
     var label: String {
@@ -200,11 +225,11 @@ enum ModelBrowserUse {
     /// answer — a media checkpoint is never chat-pickable and a chat model has
     /// no modality. Every on-disk row can then offer a Use, instead of Discover
     /// and the Media pane quietly ending at Delete the way My Models did (#228).
-    static func mediaModel(atPath path: String?, in models: [LocalModel]) -> (model: LocalModel, modality: MediaModality)? {
+    static func mediaModel(atPath path: String?, in models: [LocalModel], rows: [ModelInfo] = []) -> (model: LocalModel, modality: MediaModality)? {
         guard let path, !path.isEmpty else { return nil }
         let wanted = normalize(path)
-        guard let m = models.first(where: { normalize($0.path) == wanted }),
-              let modality = MediaModality(modelType: m.modelType) else { return nil }
+        guard let m = models.first(where: { normalize($0.path) == wanted && $0.isUsable }),
+              let modality = MediaModality.of(modelType: m.mediaModelType, path: m.path, rows: rows) else { return nil }
         return (m, modality)
     }
 
@@ -215,12 +240,12 @@ enum ModelBrowserUse {
         return selected.map(normalize) == normalize(only) ? nil : only
     }
 
-    /// The decision checkpoint (Laya, Kev, D1) at `path`: My Models offers it a
+    /// The decision checkpoint (d1, Clef) at `path`: My Models offers it a
     /// Use that opens Decisions, so Discover does too.
     static func decisionModel(atPath path: String?, in models: [LocalModel]) -> LocalModel? {
         guard let path, !path.isEmpty else { return nil }
         let wanted = normalize(path)
-        return models.first { normalize($0.path) == wanted && isDecisionModelType($0.modelType) }
+        return models.first { normalize($0.path) == wanted && $0.isUsable && $0.isDecisionPack }
     }
 
     private static func normalize(_ path: String) -> String {

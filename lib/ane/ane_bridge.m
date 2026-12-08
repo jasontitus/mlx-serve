@@ -47,15 +47,121 @@ static double bridge_seconds(void) {
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
 }
 
+typedef struct {
+    const char *cls;
+    bool is_meta;
+    const char *selector;
+    const char *encoding;
+} bridge_abi_spec;
+
+/* An encoding's call shape: arm64 frame offsets follow from the types, and the
+ * tag of a struct behind a pointer never reaches the call, so both drop out. */
+static void bridge_call_shape(const char *enc, char *out, size_t cap) {
+    size_t n = 0;
+    int depth = 0;
+    for (; *enc && n + 1 < cap; enc++) {
+        char c = *enc;
+        if (c == '{' && depth++ == 0) out[n++] = c;
+        else if (c == '}' && --depth == 0) out[n++] = c;
+        else if (depth == 0 && (c < '0' || c > '9')) out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+static bool bridge_same_call(const char *got, const char *expected) {
+    char a[256], b[256];
+    if (!got) return false;
+    bridge_call_shape(got, a, sizeof a);
+    bridge_call_shape(expected, b, sizeof b);
+    return strcmp(a, b) == 0;
+}
+
+static bool bridge_check_method(const char *cls_name, bool is_meta,
+                                const char *sel_name, const char *expected,
+                                bool log_mismatch) {
+    if (!cls_name || !sel_name || !expected) return false;
+    Class cls = objc_lookUpClass(cls_name);
+    if (!cls) {
+        if (log_mismatch)
+            fprintf(stderr, "[ane] ObjC ABI missing class: %s\n", cls_name);
+        return false;
+    }
+    SEL sel = sel_registerName(sel_name);
+    Method m = is_meta ? class_getClassMethod(cls, sel)
+                       : class_getInstanceMethod(cls, sel);
+    if (!m) {
+        if (log_mismatch)
+            fprintf(stderr, "[ane] ObjC ABI missing method: %s %s\n",
+                    cls_name, sel_name);
+        return false;
+    }
+    const char *got = method_getTypeEncoding(m);
+    if (!bridge_same_call(got, expected)) {
+        if (log_mismatch)
+            fprintf(stderr,
+                    "[ane] ObjC ABI mismatch: %s %s (expected %s, got %s)\n",
+                    cls_name, sel_name, expected, got ? got : "<null>");
+        return false;
+    }
+    return true;
+}
+
+static bool bridge_instance_abi_ok(id obj, SEL sel, const char *expected) {
+    if (!obj || ![obj respondsToSelector:sel]) return false;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    const char *got = m ? method_getTypeEncoding(m) : NULL;
+    return bridge_same_call(got, expected);
+}
+
+int msv_ane_abi_check(const char *cls, bool is_meta, const char *selector,
+                      const char *expected_encoding) {
+    return bridge_check_method(cls, is_meta, selector, expected_encoding,
+                               false) ? 1 : 0;
+}
+
 int msv_ane_bridge_available(void) {
-    static int state = -1;
-    if (state >= 0) return state;
-    dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
-           "AppleNeuralEngine", RTLD_NOW);
-    state = NSClassFromString(@"_ANEInMemoryModelDescriptor") != nil &&
-            NSClassFromString(@"_ANEInMemoryModel") != nil &&
-            NSClassFromString(@"_ANERequest") != nil &&
-            NSClassFromString(@"_ANEIOSurfaceObject") != nil;
+    static int state = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen(
+            "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
+            "AppleNeuralEngine", RTLD_NOW);
+        if (!handle) return;
+        static const bridge_abi_spec specs[] = {
+            {"_ANEInMemoryModelDescriptor", true,
+             "modelWithMILText:weights:optionsPlist:", "@40@0:8@16@24@32"},
+            {"_ANEInMemoryModel", true,
+             "inMemoryModelWithDescriptor:", "@24@0:8@16"},
+            {"_ANEInMemoryModel", false,
+             "hexStringIdentifier", "@16@0:8"},
+            {"_ANEInMemoryModel", false,
+             "compileWithQoS:options:error:", "B36@0:8I16@20^@28"},
+            {"_ANEInMemoryModel", false,
+             "loadWithQoS:options:error:", "B36@0:8I16@20^@28"},
+            {"_ANEInMemoryModel", false,
+             "unloadWithQoS:error:", "B28@0:8I16^@20"},
+            {"_ANEInMemoryModel", false,
+             "evaluateWithQoS:options:request:error:", "B44@0:8I16@20@28^@36"},
+            {"_ANEIOSurfaceObject", true,
+             "objectWithIOSurface:", "@24@0:8^{__IOSurface=}16"},
+            {"_ANERequest", true,
+             "requestWithInputs:inputIndices:outputs:outputIndices:"
+             "weightsBuffer:perfStats:procedureIndex:",
+             "@72@0:8@16@24@32@40@48@56@64"},
+        };
+        for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+            if (!bridge_check_method(specs[i].cls, specs[i].is_meta,
+                                     specs[i].selector, specs[i].encoding,
+                                     true))
+                return;
+        }
+        if (msv_ane_abi_check("_ANEDeviceInfo", true, "hasANE", "B16@0:8")) {
+            Class dev = NSClassFromString(@"_ANEDeviceInfo");
+            if (!((BOOL(*)(Class, SEL))objc_msgSend)(dev, @selector(hasANE)))
+                return;
+        }
+        state = 1;
+    });
     return state;
 }
 
@@ -77,11 +183,6 @@ static NSString *bridge_cache_root(void) {
     [[NSFileManager defaultManager] createDirectoryAtPath:root
         withIntermediateDirectories:YES attributes:nil error:nil];
     return root;
-}
-
-bool msv_ane_cache_enabled(void) {
-    const char *env = getenv("MLX_SERVE_ANE_CACHE");
-    return !env || atoi(env) != 0;
 }
 
 static void bridge_write_sources(NSString *directory, NSData *program,
@@ -304,12 +405,6 @@ static void bridge_cache_store(NSString *identifier, NSString *directory) {
         [entry stringByAppendingPathComponent:@"compiled.ok"] atomically:YES];
 }
 
-static void bridge_cache_evict(const char *identifier) {
-    if (!identifier) return;
-    [[NSFileManager defaultManager]
-        removeItemAtPath:bridge_cache_entry(@(identifier)) error:nil];
-}
-
 /* Symbol indices for one procedure: oMLX query the model rather than
  * assuming 0..count-1 (qwen35_ane.mm:724-731), because a bank's procedures
  * do NOT share one symbol numbering — the identity mapping serves procedure
@@ -321,7 +416,8 @@ static void bridge_cache_evict(const char *identifier) {
  * one, reachable through its `-model` accessor once the net is loaded. So
  * the lookup unwraps first and only then falls back to identity. */
 static id bridge_inner_model(id in_memory_model) {
-    if (![in_memory_model respondsToSelector:@selector(model)]) return nil;
+    if (!bridge_instance_abi_ok(in_memory_model, @selector(model), "@16@0:8"))
+        return nil;
     return ((id(*)(id, SEL))objc_msgSend)(in_memory_model, @selector(model));
 }
 
@@ -330,7 +426,8 @@ static NSArray *bridge_symbol_indices(id in_memory_model, bool want_input,
     id model = bridge_inner_model(in_memory_model) ?: in_memory_model;
     NSString *key = want_input ? @"ANEFModelInputSymbolIndexArray"
                                : @"ANEFModelOutputSymbolIndexArray";
-    if ([model respondsToSelector:@selector(procedureInfoForProcedureIndex:)]) {
+    if (bridge_instance_abi_ok(model, @selector(procedureInfoForProcedureIndex:),
+                               "@20@0:8I16")) {
         id info = ((id(*)(id, SEL, unsigned int))objc_msgSend)(
             model, @selector(procedureInfoForProcedureIndex:), proc);
         if ([info isKindOfClass:[NSDictionary class]]) {
@@ -352,8 +449,8 @@ static NSArray *bridge_symbol_indices(id in_memory_model, bool want_input,
  * the caller's split ladder walks down to banks of one. */
 static bool bridge_has_symbol_api(id in_memory_model) {
     id model = bridge_inner_model(in_memory_model) ?: in_memory_model;
-    return model &&
-        [model respondsToSelector:@selector(procedureInfoForProcedureIndex:)];
+    return bridge_instance_abi_ok(
+        model, @selector(procedureInfoForProcedureIndex:), "@20@0:8I16");
 }
 
 /* Whether a failed compile is one of the compiler's nondeterministic internal errors ("Couldn't do
@@ -368,13 +465,44 @@ static bool bridge_retryable(NSError *failure) {
  * builds are in flight. */
 #define BRIDGE_BARE_TRIES 3
 
+/* The models loaded now, every user's: weak, so one freed without an unload drops out too. */
+static NSHashTable *bridge_resident_set(void) {
+    static NSHashTable *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [NSHashTable weakObjectsHashTable]; });
+    return set;
+}
+
+static void bridge_mark_resident(id model, bool resident) {
+    NSHashTable *set = bridge_resident_set();
+    @synchronized (set) {
+        if (resident) [set addObject:model];
+        else [set removeObject:model];
+    }
+}
+
+uint32_t msv_ane_resident(void) {
+    NSHashTable *set = bridge_resident_set();
+    @synchronized (set) {
+        return (uint32_t)set.allObjects.count;
+    }
+}
+
+/* Unloads `model`; it no longer counts as resident whatever the runtime answers. */
+static BOOL bridge_unload(id model, NSError **failure) {
+    bridge_mark_resident(model, false);
+    return ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(model, @selector(unloadWithQoS:error:), 21, failure);
+}
+
 /* Load `model`, again after a pause when the runtime refuses. */
 static BOOL bridge_load(id model, NSDictionary *options, NSError **failure) {
     for (int attempt = 0;; attempt++) {
         *failure = nil;
         if (((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
-                model, @selector(loadWithQoS:options:error:), 21, options, failure))
+                model, @selector(loadWithQoS:options:error:), 21, options, failure)) {
+            bridge_mark_resident(model, true);
             return YES;
+        }
         if (attempt + 1 >= BRIDGE_BARE_TRIES) return NO;
         usleep(200000);
     }
@@ -430,8 +558,7 @@ static bool bridge_compile_load(const char *name, id model, NSData *program,
     });
     NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:identifier];
     NSFileManager *files = [NSFileManager defaultManager];
-    bool cache = msv_ane_cache_enabled();
-    bool cached = cache && bridge_cache_restore(identifier, directory);
+    bool cached = bridge_cache_restore(identifier, directory);
     if (cached) bridge_cache_tag(bridge_cache_entry(identifier));
     if (!cached) bridge_write_sources(directory, program, weights);
     [[NSString stringWithFormat:@"%d", getpid()]
@@ -467,10 +594,8 @@ static bool bridge_compile_load(const char *name, id model, NSData *program,
             [files removeItemAtPath:directory error:nil];
             return false;
         }
-        if (cache) {
-            bridge_cache_prune();
-            bridge_cache_store(identifier, directory);
-        }
+        bridge_cache_prune();
+        bridge_cache_store(identifier, directory);
     }
     /* The staging weights blob and MIL text are COMPILE inputs only —
      * the warm-restore path loads AND SERVES from a mirror that never
@@ -636,9 +761,7 @@ int msv_ane_model_unload(msv_ane_model *handle, char *error, size_t error_size) 
     }
     @autoreleasepool {
         NSError *failure = nil;
-        if (!((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
-                (__bridge id)handle->model, @selector(unloadWithQoS:error:), 21,
-                &failure)) {
+        if (!bridge_unload((__bridge id)handle->model, &failure)) {
             bridge_fail(error, error_size, "ANE unload failed: %s",
                         failure ?
                         failure.localizedDescription.UTF8String : "?");
@@ -657,11 +780,8 @@ int msv_ane_model_reload(msv_ane_model *handle, char *error, size_t error_size) 
         NSString *directory = @(handle->staging_directory);
         bridge_cache_restore(directory.lastPathComponent, directory);
         NSError *failure = nil;
-        if (!((BOOL(*)(id, SEL, unsigned int, id, NSError **))objc_msgSend)(
-                (__bridge id)handle->model,
-                @selector(loadWithQoS:options:error:), 21,
-                handle->options ? (__bridge id)handle->options : @{},
-                &failure)) {
+        if (!bridge_load((__bridge id)handle->model,
+                         handle->options ? (__bridge id)handle->options : @{}, &failure)) {
             bridge_fail(error, error_size, "ANE reload failed: %s",
                         failure ?
                         failure.localizedDescription.UTF8String : "?");
@@ -677,8 +797,7 @@ void msv_ane_model_free(msv_ane_model *handle) {
         if (handle->model) {
             id model = (__bridge_transfer id)handle->model;
             NSError *failure = nil;
-            ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
-                model, @selector(unloadWithQoS:error:), 21, &failure);
+            bridge_unload(model, &failure);
         }
         if (handle->requests) {
             id requests = (__bridge_transfer id)handle->requests;
@@ -691,10 +810,6 @@ void msv_ane_model_free(msv_ane_model *handle) {
         if (handle->staging_directory) {
             [[NSFileManager defaultManager]
                 removeItemAtPath:@(handle->staging_directory) error:nil];
-            if (!msv_ane_cache_enabled())
-                bridge_cache_evict(strrchr(handle->staging_directory, '/') ?
-                    strrchr(handle->staging_directory, '/') + 1 :
-                    handle->staging_directory);
             free(handle->staging_directory);
         }
     }
@@ -848,7 +963,8 @@ msv_ane_program *msv_ane_program_create(const char *name, const char *mil,
         p->options = (__bridge_retained void *)options_list;
         {
             id inner = bridge_inner_model(models[0]);
-            NSDictionary *attrs = [inner respondsToSelector:@selector(modelAttributes)] ?
+            NSDictionary *attrs = bridge_instance_abi_ok(
+                inner, @selector(modelAttributes), "@16@0:8") ?
                 ((id(*)(id, SEL))objc_msgSend)(inner, @selector(modelAttributes)) : nil;
             if (![attrs isKindOfClass:[NSDictionary class]] || !attrs[@"NetworkStatusList"]) {
                 bridge_fail(error, error_size, "ANE %s: no model attributes to bind by", name);
@@ -861,7 +977,7 @@ msv_ane_program *msv_ane_program_create(const char *name, const char *mil,
     fail:
         for (id m in models) {
             NSError *failure = nil;
-            ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(m, @selector(unloadWithQoS:error:), 21, &failure);
+            bridge_unload(m, &failure);
         }
         if (p->staging_directory) {
             if (bridge_staging_release(p->staging_directory))
@@ -880,7 +996,7 @@ void msv_ane_program_free(msv_ane_program *p) {
             NSArray *models = (__bridge_transfer NSArray *)p->models;
             for (id m in models) {
                 NSError *failure = nil;
-                ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(m, @selector(unloadWithQoS:error:), 21, &failure);
+                bridge_unload(m, &failure);
             }
         }
         if (p->attributes) {
@@ -894,8 +1010,6 @@ void msv_ane_program_free(msv_ane_program *p) {
         if (p->staging_directory) {
             if (bridge_staging_release(p->staging_directory)) {
                 [[NSFileManager defaultManager] removeItemAtPath:@(p->staging_directory) error:nil];
-                if (!msv_ane_cache_enabled())
-                    bridge_cache_evict(strrchr(p->staging_directory, '/') + 1);
             }
             free(p->staging_directory);
         }

@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import SwiftUI
 import AppKit
@@ -242,9 +243,9 @@ final class VideoGenService: ObservableObject {
                 if let eta = clock.eta(totalSteps: max(total, 1),
                                        floorPerStep: pricing.perStep, tail: pricing.tail),
                    eta > 0 {
-                    message += " \(H3TimeEstimate.duration(eta)) left"
+                    message += " \(L10n.format("%@ left", H3TimeEstimate.duration(eta)))"
                 }
-                if let data = MediaSSE.previewJPEG(ev), let img = NSImage(data: data) {
+                if let img = MediaSSE.previewImage(ev) {
                     setLivePreview(img, for: gen)
                 }
                 if let onStep { onStep(step, max(total, 1)) } else {
@@ -538,7 +539,8 @@ final class VideoGenService: ObservableObject {
     /// hijacks the Video window. `onProgress` drives the chat's own meter, which
     /// matters most here: this is the tool that takes minutes.
     func generateForAgent(_ request: VideoGenRequest, server: ServerManager,
-                          onProgress: ((MediaGenProgress) -> Void)? = nil) async throws -> String {
+                          onProgress: ((MediaGenProgress) -> Void)? = nil,
+                          onPreview: ((NSImage) -> Void)? = nil) async throws -> String {
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaGenError.emptyInput("Prompt")
         }
@@ -555,6 +557,11 @@ final class VideoGenService: ObservableObject {
                                          message: message, startedAt: startedAt))
         }
         report(0, 0, "Loading model")
+        guard let refs = await Task.detached(priority: .userInitiated, operation: {
+            await Self.refPayloads(for: request)
+        }).value else {
+            throw MediaGenError.server(L10n.text("Couldn't read one of the reference files."))
+        }
 
         let (port, modelId, unloadId) = try await server.prepareGenModel(
             lanModelId: request.lanModelId, repo: request.model.repo)
@@ -564,11 +571,14 @@ final class VideoGenService: ObservableObject {
         do {
             var decoded: DecodedFrames? = nil
             let body = Self.requestBody(model: modelId, prompt: request.prompt,
-                                        request: request, firstFrameB64: nil, audioB64: nil)
+                                        request: request, firstFrameB64: nil, audioB64: nil, refs: refs)
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/video/generations", json: body) {
                 switch MediaSSE.classify(ev) {
                 case .progress(let step, let total, let stage):
+                    if let onPreview, let img = MediaSSE.previewImage(ev) {
+                        onPreview(img)
+                    }
                     report(step, total == 0 ? steps : total, MediaSSE.stageLabel(stage))
                 case .complete:
                     decoded = await offMain { Self.decodeFrames(ev) }
@@ -1319,19 +1329,20 @@ final class VideoGenService: ObservableObject {
                 guard let pb = pbOut else { muxFailure = .frameBuffer(f); return }
                 CVPixelBufferLockBaseAddress(pb, [])
                 if let base = CVPixelBufferGetBaseAddress(pb) {
-                    let dst = base.assumingMemoryBound(to: UInt8.self)
                     let bpr = CVPixelBufferGetBytesPerRow(pb)
-                    for h in 0..<height {
-                        let rowBase = ((f * height + h) * width) * 3
-                        for w in 0..<width {
-                            let s = rowBase + w * 3
-                            let d = h * bpr + w * 4
-                            dst[d + 0] = src[s + 2] // B
-                            dst[d + 1] = src[s + 1] // G
-                            dst[d + 2] = src[s + 0] // R
-                            dst[d + 3] = 255        // A
-                        }
-                    }
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: src.advanced(by: f * height * width * 3)),
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: width * 3
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: base,
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: bpr
+                    )
+                    vImageConvert_RGB888toBGRA8888(&srcBuf, nil, 255, &dstBuf, false, vImage_Flags(kvImageNoFlags))
                 }
                 CVPixelBufferUnlockBaseAddress(pb, [])
                 let pts = CMTime(value: Int64(f) * Int64(ts) / Int64(max(fps, 1)), timescale: ts)

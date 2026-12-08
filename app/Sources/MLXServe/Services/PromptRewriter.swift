@@ -10,11 +10,16 @@ enum PromptRewriter {
     struct Request: Equatable {
         let system: String
         let user: String
-        var maxTokens = 2048
+        /// 0 = no cap, the server allows the rest of the context: a capped reply let a thinking model spend it all on the
+        /// think. The think itself is bounded by the effort.
+        var maxTokens = 0
+        var reasoningEffort = "medium"
         /// The clip's first frame, shown to a chat model that can see it.
         var firstFrame: Data? = nil
         /// What the model must do with the picture; said only when it is sent.
         var firstFrameRule = ""
+        /// The first picture is the one an image edit changes, not a video's opening frame.
+        var editsFirstFrame = false
         /// Reference pictures (`<Picture 1>`, `<Picture 2>`, …), in order, after any first frame.
         var references: [Data] = []
         /// Everything a chat model that can see is shown, in order.
@@ -41,8 +46,22 @@ enum PromptRewriter {
         makes the video cut away from the picture.
         """
 
+    /// Video models speak only words written out in their notation; speech described without its words comes out as
+    /// gibberish.
+    private static func speechRule(_ format: VideoPromptFormat) -> String {
+        let notation = format == .ltx
+            ? "in double quotes, naming its language (\"speaking English\")"
+            : "inside <d>[Language] …</d> right after the speaker's id, as in (S1) says <d>[English] …</d>"
+        return "Write every spoken, sung or rapped line word for word \(notation). Use the language the user asks for, "
+            + "else the language of the words they give, else English. When the user implies speech but gives no words, "
+            + "write short lines that fit the clip: never describe talking, singing or rapping without its words."
+    }
+
     /// A reference model follows its pictures, so a prompt that describes a subject differently
     /// fights them.
+    static let editSourceRule = "The attached picture is the one being edited. Write the change in terms of what it actually shows, "
+        + "and name what must stay as it is in it (the subject, their face, the pose, the background) unless the request changes it."
+
     static func referencesRule(count: Int, afterFirstFrame: Bool) -> String {
         let names = count == 1 ? "is <Picture 1>" : "are <Picture 1> to <Picture \(count)>"
         return "The attached reference pictures \(names), in the order attached" + (afterFirstFrame ? " after the first frame" : "")
@@ -53,14 +72,23 @@ enum PromptRewriter {
     /// so a picture with text is written as Qwen's own prompt enhancer writes it.
     /// `mossCanvas`: MOSS-Image, whose reply may be a pixel layout draft for
     /// that canvas (compiled by `finish`).
+    /// `detailedCaption`: MiniMax-H3-Image, whose text-to-image prompt is one detailed caption.
+    /// `source`: the picture an edit changes, shown to a chat model that can see it.
     static func image(text: String, editing: Bool, groups: [ImagePromptExampleGroup], denseText: Bool,
-                      mossCanvas: MossLayout.Canvas? = nil) -> Request {
+                      mossCanvas: MossLayout.Canvas? = nil, detailedCaption: Bool = false, source: Data? = nil) -> Request {
         // An edit repertoire has up to eight groups: two each keeps the system prompt short.
         let examples = groups.flatMap { $0.examples.prefix(2) }.map(\.body)
+        if detailedCaption && !editing {
+            return request(noun: "image prompt", shape: detailedCaptionShape, examples: examples, text: text)
+        }
         if editing {
-            return request(noun: "image edit instruction",
-                           shape: "Write ONE imperative instruction about the attached picture, like the examples: what to change and what must stay the same.",
-                           examples: examples, text: text)
+            var r = request(noun: "image edit instruction",
+                            shape: "Write ONE imperative instruction about the picture being edited, like the examples: what to change and what must stay the same.",
+                            examples: examples, text: text)
+            r.firstFrame = source
+            r.firstFrameRule = editSourceRule
+            r.editsFirstFrame = source != nil
+            return r
         }
         if let canvas = mossCanvas {
             var r = request(noun: "image prompt", shape: mossShape(canvas), examples: examples, text: text)
@@ -83,6 +111,24 @@ enum PromptRewriter {
         Write one or two sentences of plain prose like the examples: subject, setting, lighting, composition, medium. \
         Put any text that must appear in the picture in double quotes, word for word: never drop, shorten or reword it.
         """
+
+    /// MiniMax-H3-Image was trained on long captions written by MiniMax's expander (MiniMax-H3-Image-PE): what the
+    /// image is, then each element where it sits, then the light. Written from its published examples, not copied.
+    private static let detailedCaptionShape = """
+        Write ONE paragraph of plain English that describes the whole picture in detail, like the examples:
+        - Open with what the image is (a photograph, an illustration, a poster, a screenshot), its viewpoint and framing.
+        - Then the main subject: what it is, how it looks, what it wears, its pose and expression, what it holds or touches.
+        - Then every other element, each placed in the frame (on the left, in the upper right corner, behind the subject).
+        - Close with the setting, the light (its direction and colour), the palette and the lens or medium.
+        Keep every fact the user gave: names, numbers, colours and how many main subjects there are. \
+        A named character, person, place or product keeps its exact name and gets no looks the user did not give \
+        (face, hair, costume, colours): the image model already knows it, and a wrong detail overrides that. \
+        Describe only what can be seen: no moods, stories or sounds. \
+        Put any text in the picture in double quotes, word for word, and say where it sits; \
+        a poster, chart, menu or screen is described region by region in reading order. \
+        Write in English whatever the language of the request, keeping quoted text as given. Aim for 120 to 220 words.
+        """
+
 
     /// Condensed from the text-image rules of Qwen-Image's prompt enhancer
     /// (QwenLM/Qwen-Image `prompt_utils_2512.py`, Apache-2.0; see NOTICE).
@@ -121,9 +167,10 @@ enum PromptRewriter {
     static func video(text: String, format: VideoPromptFormat, seconds: Int, firstFrame: Data? = nil,
                       references: [Data] = []) -> Request {
         let labels = H3PromptExamples.sections(for: format)
-        let shape = labels.isEmpty
-            ? "Write ONE paragraph of 4-8 sentences like the examples: subject, action, camera movement, lighting, setting, sound. Keep spoken dialogue in double quotes."
-            : "Write the prompt in the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", ")). Keep any <Picture N>, <Video N> or <Audio N> references verbatim."
+        let shape = (labels.isEmpty
+            ? "Write ONE paragraph of 4-8 sentences like the examples: subject, action, camera movement, lighting, setting, sound."
+            : "Write the prompt in the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", ")). Keep any <Picture N>, <Video N> or <Audio N> references verbatim.")
+            + " " + speechRule(format)
         var r = request(noun: "video prompt", shape: shape,
                         examples: H3PromptExamples.examples(for: format).prefix(3).map(\.body), text: text,
                         note: "The clip is \(seconds) seconds long. Describe only what happens in that time: no more action than fits.")
@@ -139,9 +186,10 @@ enum PromptRewriter {
     static func storyboard(idea: String, format: VideoPromptFormat, totalSeconds: Int,
                            shotSeconds: ClosedRange<Int>, firstFrame: Data? = nil) -> Request {
         let labels = H3PromptExamples.sections(for: format)
-        let shape = labels.isEmpty
-            ? "one paragraph of 4-8 sentences: subject, action, camera movement, lighting, setting, sound. Keep spoken dialogue in double quotes."
-            : "the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", "))."
+        let shape = (labels.isEmpty
+            ? "one paragraph of 4-8 sentences: subject, action, camera movement, lighting, setting, sound."
+            : "the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", ")).")
+            + " " + speechRule(format)
         let shots = max(1, Int((Double(totalSeconds) / Double(shotSeconds.upperBound)).rounded(.up)))
         return Request(system: """
             You plan a long video as a storyboard of shots for a generative video model. \
@@ -159,8 +207,6 @@ enum PromptRewriter {
             \(H3PromptExamples.examples(for: format).prefix(2).map(\.body).joined(separator: "\n\n---\n\n"))
             """,
             user: "Story:\n\n\(idea)\n\nTotal length: \(totalSeconds) seconds, about \(shots) shots.",
-            // A labelled shot runs to a few hundred tokens, and a long story is dozens of shots.
-            maxTokens: 1024 + 512 * shots,
             firstFrame: firstFrame,
             firstFrameRule: firstFrameRule + " Shot 1 opens on it, and every later shot keeps that look.")
     }

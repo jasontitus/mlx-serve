@@ -23,10 +23,8 @@ private let supportedArchitectureTagPrefixes: [String] = [
     "nemotron",   // nemotron_h (Mamba2 SSM hybrid)
     "lfm",        // lfm2, lfm2_vl (Liquid state-space hybrid; VL serves images)
     "bert",       // encoder-only embedding models (/v1/embeddings)
-    "hunyuan",    // Tencent Hunyuan 3 (model_type hy_v3) — repos tag "hunyuan"
-    "hy_v3",      // …and/or the model_type verbatim (some tag only that)
     "laguna",     // poolside Laguna S 2.1 — repos tag "laguna" and/or "laguna-s-2.1"
-    "inkling",    // Thinking Machines Inkling Small — repos tag "inkling" and/or "inkling_mm_model"
+    "inkling",    // Thinking Machines Inkling 2 — repos tag "inkling" and/or "inkling2_loop"
     "muse",       // meta-models Muse-Glimmer-30B — repos tag "muse_glimmer" (and *_text)
     "bailing",    // inclusionAI Ling 3.0 — repos tag "bailing_moe_v3" and/or "bailing_hybrid"
     "ling",       // …and/or the family name
@@ -39,31 +37,23 @@ private let supportedArchitectureTagPrefixes: [String] = [
 /// model_type values from config.json that the Zig server can load.
 /// MLX-format DeepSeek-V4 is intentionally NOT in this set — DSV4 is served
 /// by the embedded ds4 engine, which loads the GGUF checkpoint directly.
-/// Served model types the Hugging Face search does not offer: the server loads them only
-/// from an mlx-stream pack (the trunk beside an `experts.bin` bank), and an ordinary
-/// checkpoint with the same model_type does not load. A local pack still lists and picks.
-let streamOnlyModelTypes: Set<String> = ["glm_moe_dsa"]
-
 let supportedModelTypes: Set<String> = [
     "gemma3", "gemma3_text", "gemma4", "gemma4_text",
     "gemma4_unified", "gemma4_unified_text",
-    "diffusion_gemma", // DiffusionGemma block diffusion (text-only; vision tower not wired)
     "qwen3", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next",
     "qwen3_moe", "qwen3_moe_text",
     "qwen4_exp", "qwen4_exp_text", // Qwen3.8-Flash-Next (GDN + QSA + n-gram PLE MoE)
-    "qwen4_moe", "qwen4_moe_text", // Qwen4-35B-A3B, served on the qwen4_exp arch
+    "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", // Qwen4 dense + MoE (qwen4_exp trunk)
     "qwen2",
     "llama", "mistral",
-    "lfm2", "lfm2_vl", "lfm2_moe", // Liquid LFM2.5; the VL tag adds a SigLIP2-NaFlex tower
+    "lfm2", "lfm2_vl", "lfm2-vl", "lfm2_moe", // Liquid LFM2.5; the VL tag adds a SigLIP2-NaFlex tower
+    "lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni", // Liquid LFM3: text, VL, speech in + out, all of it
     "nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni",
-    "hy_v3", // Tencent Hunyuan 3 (295B-A21B MoE)
+    "nemo_speechlm", "nemotron_transcribe", // NVIDIA Nemotron 3.5 Transcribe (speech in, Nemotron-H trunk); mlx-audio names it the second
     "laguna", // poolside Laguna S 2.1 (117.6B-A8.5B MoE coder)
-    "kolibri1", // Aleph Alpha Kolibri-1 (78B-A3.5B MoE)
     "flint", // Recursive Flint (39.8B-A2.5B MoE coder)
-    "mimo_v2", "mimo_v2_flash", // Xiaomi MiMo-V2.6-Flash (309B-A15B MoE, mlx-lm layout packs)
     "glm5_next", "glm5_next_text", // Z.ai GLM-5.3-Flash (KDA + DSA hybrid MoE, text + vision)
-    "glm_moe_dsa", // Z.ai GLM-5.3 (744B MoE): an mlx-stream pack (the trunk beside an experts.bin bank)
-    "inkling_mm_model", // Thinking Machines Inkling Small (276B-A12B MoE)
+    "inkling2_loop", // Thinking Machines Inkling 2 Mini (26.4B-A3.4B looped MoE; text and images)
     "muse_glimmer", "muse_glimmer_text", // meta-models Muse-Glimmer-30B (text + vision)
     "bailing_hybrid", // inclusionAI Ling 3.0 (KDA + MLA hybrid MoE)
     "spark2_5", // XHToken Spark-X2.5 (dense sliding/full GQA, per-head attn gate)
@@ -78,7 +68,7 @@ let supportedModelTypes: Set<String> = [
     // "deepseek_v4" = DeepSeek-V4-Flash via the ds4 engine. Both are served, so
     // neither should be flagged "unsupported architecture" in the model browser.
     "gguf", "deepseek_v4",
-    "deepseek_v41", // DeepSeek-V4.1-Flash: MLX packs (src/deepseek_v41.zig), the EXL3 repack on mlx-stream
+    "deepseek_v41", // DeepSeek-V4.1-Flash: MLX packs (src/plugins/deepseek_v41/deepseek_v41.zig), the EXL3 repack through the turboexl3_ds41 plugin
     "gpt_oss",
 ]
 
@@ -88,9 +78,10 @@ let supportedModelTypes: Set<String> = [
 /// so they must pass the architecture gate (not show "Unsupported
 /// architecture" in the Downloaded tab) while still being excluded from
 /// chat-model pickers (`LocalModel.isChatPickable` checks this separately).
-/// Mirrors `model_discovery.isMediaModelType` (Zig).
+/// Mirrors the server's media plugins (their `model_types`) for rows no server
+/// has classified: a Discover search hit, a download on disk.
 private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "qwen_image", "moss_image", "hunyuan3d"]
-// Mirrors `gen.media_model_types` on the server. Drift here is not cosmetic:
+// Mirrors the media plugins' `model_types` on the server. Drift here is not cosmetic:
 // a media model missing from this list fails the ARCHITECTURE gate outright,
 // so the browser draws it a red "Unsupported" — which is what happened to
 // `minimax_music3` on the same screen that offers to download it, and to bare
@@ -101,13 +92,26 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 // architecture" are different decisions, and it was getting both. Exclusion
 // from pickers is `isChatPickable`'s job, which reads this same list. #228.
 //
-// `MediaModalityParityTests` reads `media_model_types` out of src/gen.zig and
-// asserts this agrees. Zig already pinned its own two copies against each
-// other; nothing pinned Swift, which is why this drifted unnoticed.
+// `MediaModalityParityTests` reads every media plugin's `model_types` out of src/plugins/*/config.zig and
+// asserts this agrees; the server's own discovery and dispatch read those plugins.
 private let mediaModelTypeExactValues: Set<String> = [
-    "qwen3_tts", "AudioVideo", "acestep", "minimax_h3", "minimax_music3", "kokoro", "mageflow", "laya", "kev",
-    "stable_audio3", "clef", "d1", "yue2", "nemotron_diarization", "trellis2", "pixal3d",
+    "qwen3_tts", "dense", "AudioVideo", "acestep", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
+    "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
+    "idol", "bailingmm_moe_v2_lite",
 ]
+
+/// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and
+/// `aggregator_config` (`src/plugins/ming_tts/config.zig`). A local config is judged on the same keys.
+let mediaTypeMarkers: [String: [String]] = ["dense": ["ditar_config", "aggregator_config"]]
+
+/// A Hub search row's config carries only `model_type` and `architectures`, so there the class the
+/// marker-claimed packs declare stands in for the markers.
+let mediaTypeHubArchitectures: [String: String] = ["dense": "BailingMMNativeForConditionalGeneration"]
+
+/// False when `config` declares a marker-claimed media type without its markers.
+func mediaMarkersHold(modelType: String, config: [String: Any]) -> Bool {
+    mediaTypeMarkers[modelType].map { $0.allSatisfy { config[$0] != nil } } ?? true
+}
 
 func isMediaModelType(_ modelType: String) -> Bool {
     if mediaModelTypeExactValues.contains(modelType) { return true }
@@ -117,7 +121,7 @@ func isMediaModelType(_ modelType: String) -> Bool {
 /// Typed-decision models (`POST /v1/decisions`): the Use button opens the
 /// Decisions window instead of a create pane.
 func isDecisionModelType(_ modelType: String) -> Bool {
-    modelType == "laya" || modelType == "kev" || modelType == "d1" || modelType == "clef"
+    modelType == "d1" || modelType == "clef"
 }
 
 /// Media architectures a **Discover search row** may offer as a download.
@@ -142,18 +146,39 @@ func discoverableMediaModelType(_ modelType: String) -> Bool {
 /// Use button that only knew "audio" would drop a music model on the Voice
 /// tab. `CustomMediaModels.musicFamily` is the existing discriminator; this is
 /// the same split, minus the running-server requirement (a browser row is a
-/// filesystem `LocalModel` with no capabilities).
+/// filesystem `LocalModel` with no capabilities; a server row names it as `modality`).
 enum MediaModality: CaseIterable {
     case image, voice, music, sound, video, mesh
+
+    /// A `/v1/models` row's `modality` (src/host/api/model_row_facts.zig); nil for one with no create pane.
+    init?(served: String) {
+        switch served {
+        case "image": self = .image
+        case "speech": self = .voice
+        case "music": self = .music
+        case "sound": self = .sound
+        case "video": self = .video
+        case "3d": self = .mesh
+        default: return nil
+        }
+    }
+
+    /// The pane of the local pack at `path`: what the server says of it when it lists the pack (an outside
+    /// plugin's packs included), else the app's own map of `modelType` (no server, or an older one).
+    static func of(modelType: String, path: String, rows: [ModelInfo]) -> MediaModality? {
+        if let served = ModelSettingsApply.row(for: path, in: rows)?.modality { return MediaModality(served: served) }
+        return MediaModality(modelType: modelType)
+    }
 
     init?(modelType: String) {
         if modelType.hasPrefix("flux2") || modelType.hasPrefix("krea")
             || modelType.hasPrefix("mage_flow") || modelType == "mageflow"
-            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" { self = .image; return }
-        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" { self = .mesh; return }
+            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image"
+            || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
+        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" { self = .mesh; return }
         switch modelType {
-        case "qwen3_tts", "kokoro": self = .voice
-        case "acestep", "minimax_music3", "yue2": self = .music
+        case "qwen3_tts", "kokoro", "dense": self = .voice
+        case "acestep", "minimax_music3", "yue2", "heartmula": self = .music
         case "stable_audio3": self = .sound
         case "AudioVideo", "minimax_h3": self = .video
         default: return nil
@@ -202,13 +227,14 @@ enum MediaModality: CaseIterable {
 struct HFConfigMeta: Codable {
     let modelType: String?
     var diffusers: DiffusersMeta? = nil
+    var architectures: [String]? = nil
     var diffusersClassName: String? { diffusers?.className }
 
     struct DiffusersMeta: Codable {
         let className: String?
         enum CodingKeys: String, CodingKey { case className = "_class_name" }
     }
-    enum CodingKeys: String, CodingKey { case modelType = "model_type", diffusers }
+    enum CodingKeys: String, CodingKey { case modelType = "model_type", diffusers, architectures }
 }
 
 /// Served media families recognizable from a diffusers repo's `_class_name`.
@@ -218,7 +244,7 @@ struct HFConfigMeta: Codable {
 /// (they come through the main door); their raw upstream layouts are not
 /// served, so their classes deliberately map nowhere.
 private let servedDiffusersClasses: [String: String] = [
-    "MageFlowPipeline": "mage_flow", // mirrors model_discovery.peekMageFlowIndex
+    "MageFlowPipeline": "mage_flow", // mirrors the mage_flow plugin's `claims`
     "MOSSImagePipeline": "moss_image", // mirrors model_discovery.peekMossImageIndex
 ]
 
@@ -274,9 +300,12 @@ struct HFModel: Identifiable, Codable {
     /// nil = not a media repo we serve; Kokoro deliberately maps nowhere
     /// (voice-mode-only catalog rule — see `discoverableMediaModelType`).
     var mediaFamilyModelType: String? {
-        if let t = config?.modelType, discoverableMediaModelType(t) { return t }
+        if let t = config?.modelType, discoverableMediaModelType(t) {
+            guard let arch = mediaTypeHubArchitectures[t] else { return t }
+            return config?.architectures?.contains(arch) == true ? t : nil
+        }
         if let c = config?.diffusersClassName, let t = servedDiffusersClasses[c] { return t }
-        return (tags ?? []).first(where: discoverableMediaModelType)
+        return (tags ?? []).first { discoverableMediaModelType($0) && mediaTypeMarkers[$0] == nil }
     }
 
     var isServedMediaRepo: Bool { mediaFamilyModelType != nil }
@@ -312,7 +341,7 @@ struct HFModel: Identifiable, Codable {
         // HF tags every repo with its config.json model_type, so a served
         // model_type counts verbatim, no family prefix needed.
         return tags.contains { tag in
-            (supportedModelTypes.contains(tag) && !streamOnlyModelTypes.contains(tag))
+            supportedModelTypes.contains(tag)
                 || supportedArchitectureTagPrefixes.contains { tag.hasPrefix($0) }
         }
     }
@@ -362,6 +391,7 @@ struct HFModel: Identifiable, Codable {
     static let verifiedModelOptRepos: Set<String> = [
         "nvidia/Qwen3.8-Flash-Next-FP4-Local",
         "nvidia/GLM-5.3-Flash-FP4-Local",
+        "thinkingmachines/Inkling-2-Mini",
     ]
 
     /// Human-readable reason why this model isn't compatible. The row renders
@@ -485,10 +515,15 @@ struct HFModel: Identifiable, Codable {
         return String(s[r])
     }
 
-    /// Estimated on-disk / in-memory size in bytes.
-    /// Prefers safetensors parameter dtype math; falls back to tree API file sizes.
+    /// Estimated on-disk / in-memory size in bytes: the tree API's file sizes once fetched (exact), else
+    /// the safetensors dtype math.
     var estimatedSizeBytes: Int64 {
-        Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? fallbackSizeBytes ?? 0
+        fallbackSizeBytes ?? Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
+    }
+
+    /// The dtype math priced packed weights from the width in the id: a guess until the tree arrives.
+    var sizeIsPricedFromName: Bool {
+        fallbackSizeBytes == nil && (safetensors?.parameters?.keys.contains { ["U32", "I32"].contains($0.uppercased()) } ?? false)
     }
 
     /// Weight bytes from HF's `safetensors.parameters` dtype histogram. HF
@@ -543,8 +578,8 @@ struct HFModel: Identifiable, Codable {
     /// and `LocalModel` so the Downloaded tab labels match the search rows.
     static func paramSizeLabel(forName name: String) -> String? {
         // Match patterns like "31b", "E2B", "82M", "1.2B", "0.6b" preceded by - or _
-        // Negative lookahead excludes "bit" (4bit, 8bit)
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
+        // Negative lookahead excludes "bit" (4bit, 8bit) and "bpw" (3.0bpw)
+        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![IiPp])"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
               let range = Range(match.range(at: 1), in: name) else {
@@ -616,6 +651,17 @@ enum HFSortField: String {
 
 enum RAMFitness {
     case fits, tight, wontFit, unknown
+
+    /// A Discover row's dot: a model needing `bytes` against what the GPU can give a model, by the Recommended
+    /// pane's rule (`SystemMemoryInfo.fit`).
+    static func of(bytes: Int64, memory: SystemMemoryInfo) -> RAMFitness {
+        guard bytes > 0 else { return .unknown }
+        switch memory.fit(neededGB: Double(bytes) / 1_073_741_824) {
+        case .comfortable: return .fits
+        case .tight: return .tight
+        case .exceeds: return .wontFit
+        }
+    }
 }
 
 func formatCount(_ n: Int) -> String {

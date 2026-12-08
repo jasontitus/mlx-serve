@@ -22,6 +22,17 @@ final class PromptRewriterTests: XCTestCase {
         XCTAssertFalse(r.system.contains("integrated_multimodal_description:"))
     }
 
+    func testEveryVideoRewriteWritesTheSpokenWordsInItsModelsNotation() {
+        for format in [VideoPromptFormat.ltx, .h3Base, .h3Reference] {
+            for r in [PromptRewriter.video(text: "a man raps to camera", format: format, seconds: 15),
+                      PromptRewriter.storyboard(idea: "a man raps to camera", format: format, totalSeconds: 30, shotSeconds: 5...15)] {
+                XCTAssertTrue(r.system.contains("rapped line word for word"), "\(format)")
+                XCTAssertTrue(r.system.contains("else English"), "\(format)")
+                XCTAssertEqual(r.system.contains("<d>[Language]"), format != .ltx, "\(format)")
+            }
+        }
+    }
+
     func testVideoRewriteCapsTheActionAtTheClipLength() {
         for seconds in [2, 8] {
             let r = PromptRewriter.video(text: "a dog runs", format: .ltx, seconds: seconds)
@@ -122,9 +133,36 @@ final class PromptRewriterTests: XCTestCase {
         XCTAssertTrue(both.user(seeingImage: true).contains("<Picture 1>"))
     }
 
+    func testEveryEnhanceRequestThinksAtMediumWithNoOutputCap() {
+        let requests = [
+            PromptRewriter.image(text: "a fox", editing: false, groups: ImagePromptExamples.textToImage, denseText: false),
+            PromptRewriter.video(text: "they dance", format: .h3Base, seconds: 10),
+            PromptRewriter.storyboard(idea: "they dance", format: .h3Base, totalSeconds: 120, shotSeconds: 5...10),
+            MusicPromptRewriter.request(.lyrics, text: "la la", family: .acestep, other: "", instrumental: false, language: "en"),
+            MusicPromptRewriter.request(.style, text: "jazz", family: .acestep, other: "", instrumental: false, language: "en"),
+        ]
+        for r in requests {
+            XCTAssertEqual(r.maxTokens, 0, "0 = no cap: the server allows the rest of the context")
+            XCTAssertEqual(r.reasoningEffort, "medium")
+        }
+    }
+
     func testNoFirstFrameMeansNoPicture() {
         let r = PromptRewriter.video(text: "they dance", format: .h3Base, seconds: 10)
         XCTAssertNil(r.firstFrame)
         XCTAssertEqual(r.user(seeingImage: true), r.user)
     }
+
+    /// Enhance on an edit shows the chat model the picture being edited, with the rule for it.
+    func testAnEditsEnhanceSeesThePictureBeingEdited() {
+        let source = Data([1, 2, 3])
+        let edit = PromptRewriter.image(text: "make it snow", editing: true, groups: [], denseText: false, source: source)
+        XCTAssertEqual(edit.images, [source])
+        XCTAssertTrue(edit.editsFirstFrame)
+        XCTAssertTrue(edit.user(seeingImage: true).contains("being edited"))
+        XCTAssertFalse(edit.user(seeingImage: false).contains("being edited"), "the rule rides only with the picture")
+        let t2i = PromptRewriter.image(text: "a castle", editing: false, groups: [], denseText: false, source: source)
+        XCTAssertTrue(t2i.images.isEmpty, "a picture made from text has no source to show")
+    }
 }
+

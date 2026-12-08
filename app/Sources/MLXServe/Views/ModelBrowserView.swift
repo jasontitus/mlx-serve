@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Model Browser: five sections (`ModelBrowserSection`), switched by the bar
+/// Model Browser: six sections (`ModelBrowserSection`), switched by the bar
 /// across the top of the content area.
 struct ModelBrowserPane: View {
     /// Which section is showing. The pane's own bar drives it: the sidebar is
@@ -14,10 +14,10 @@ struct ModelBrowserPane: View {
 
     @State private var localFilter = ""
 
-    /// Downloading *or* failed — both belong in the queue and both earn a badge.
+    /// Downloading, paused or failed — all belong in the queue and all earn a badge.
     private var activeDownloads: [(repoId: String, state: DownloadManager.DownloadState)] {
         downloads.downloads
-            .filter { $0.value.status == .downloading || $0.value.status == .failed }
+            .filter { [.downloading, .paused, .failed].contains($0.value.status) }
             .sorted { $0.key < $1.key }
             .map { (repoId: $0.key, state: $0.value) }
     }
@@ -33,6 +33,7 @@ struct ModelBrowserPane: View {
             + readyCount(VideoModelPreset.all)
             + readyCount(MusicModelPreset.all)
             + readyCount(SoundModelPreset.all)
+            + readyCount(Model3DModelPreset.modelBrowserCatalog)
         return .live(localModelCount: appState.localModels.count,
                      activeDownloadCount: activeDownloads.count,
                      mediaReadyCount: media)
@@ -84,13 +85,14 @@ struct ModelBrowserPane: View {
         case .myModels:     MyModelsPane(filter: $localFilter)
         case .downloads:    DownloadsPane(items: activeDownloads)
         case .media:        MediaPane()
+        case .plugins:      PluginsPane(restartServer: appState.restartServer)
         }
     }
 }
 
 // MARK: - Section bar
 
-/// The browser's five sections, across the top of the content area.
+/// The browser's six sections, across the top of the content area.
 private struct ModelBrowserSectionBar: View {
     @Binding var section: ModelBrowserSection
     let badges: ModelBrowserBadgeCounts
@@ -158,7 +160,7 @@ private struct RecommendedPane: View {
     /// fourteen across four sections.
     private var memory: SystemMemoryInfo { SystemMemoryInfo.current() }
     private var starter: RecommendedModelPick {
-        RecommendedModelPick.starterPick(physicalMemoryBytes: memory.totalBytes)
+        RecommendedModelPick.starterPick(memory: memory)
     }
 
     var body: some View {
@@ -248,10 +250,12 @@ private struct RecommendedModelTable: View {
 
     private var families: [Family] {
         [
-            Family(id: "gemma", title: "Gemma 4", systemImage: "g.circle", tint: .blue,
-                   picks: RecommendedModelPick.gemmaCatalog),
+            Family(id: "liquid", title: "Liquid LFM3", systemImage: "waveform.and.person.filled", tint: .purple,
+                   picks: RecommendedModelPick.liquidCatalog),
             Family(id: "qwen", title: "Qwen", systemImage: "q.circle", tint: .teal,
                    picks: RecommendedModelPick.qwenCatalog),
+            Family(id: "inkling", title: "Inkling", systemImage: "eye.circle", tint: .indigo,
+                   picks: RecommendedModelPick.inklingCatalog),
             Family(id: "largest", title: "Largest models", systemImage: "memorychip", tint: .red,
                    picks: RecommendedModelPick.largestCatalog),
         ]
@@ -344,14 +348,12 @@ private struct MiniCapability: View {
     private var tip: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(CapabilityTip.lines(for: pick), id: \.self) { line in
-                Text(L10n.text(line)).font(.app(.caption))
+                Text(verbatim: line).font(.app(.caption))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-        .shadow(radius: 4, y: 2)
+        .glassEffect(.regular, in: .rect(cornerRadius: 6))
         .allowsHitTesting(false)
     }
 
@@ -413,7 +415,7 @@ private struct RecommendedModelTableRow: View {
     /// The other half of the catalogue — see `ModelBrowserUse.mediaModel`.
     private var usableMedia: (model: LocalModel, modality: MediaModality)? {
         let path = pick.ggufFilename != nil ? ggufFilePath : downloads.existingModelDir(for: pick.repoId)
-        return ModelBrowserUse.mediaModel(atPath: path, in: appState.localModels)
+        return ModelBrowserUse.mediaModel(atPath: path, in: appState.localModels, rows: appState.server.allModels)
     }
 
     var body: some View {
@@ -473,6 +475,7 @@ private struct RecommendedModelTableRow: View {
         .padding(.horizontal, RecTableMetrics.hPad)
         .padding(.vertical, 9)
         .background(isRecommended ? Color.accentColor.opacity(0.07) : Color.clear)
+        .remoteModelContextMenu(repoId: pick.repoId, title: pick.name, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -516,8 +519,8 @@ private struct RecommendedModelTableRow: View {
             HStack(spacing: 6) {
                 if let usable = usableModel {
                     let use = ModelUseState.resolve(
-                        selected: appState.selectedModelPath == usable.path,
-                        serverStatus: server.status
+                        path: usable.path, selectedPath: appState.selectedModelPath,
+                        serverStatus: server.status, rows: server.allModels
                     )
                     if use == .idle {
                         UseModelButton(path: usable.path, name: usable.name)
@@ -947,12 +950,13 @@ private struct DownloadsPane: View {
 
 // MARK: - Media pane
 
-/// Every media-generation model (image/audio/video/music), grouped by
-/// modality. Its own sidebar destination — there's one catalog per modality
-/// and none of them are large enough to need Discover-style search, so one
-/// scrollable page beats splitting each modality into its own sidebar row.
+/// Every media-generation model (image/audio/video/music/sound), plus the
+/// recommended 3D one, grouped by modality. Its own sidebar destination —
+/// there's one catalog per modality and none of them are large enough to need
+/// Discover-style search, so one scrollable page beats splitting each
+/// modality into its own sidebar row.
 private struct MediaPane: View {
-    private var physicalMemory: UInt64 { ProcessInfo.processInfo.physicalMemory }
+    private var memory: SystemMemoryInfo { SystemMemoryInfo.current() }
 
     var body: some View {
         ScrollView {
@@ -963,7 +967,7 @@ private struct MediaPane: View {
                     systemImage: "photo",
                     tint: .pink
                 ) {
-                    ForEach(ImageModelPreset.all) { MediaModelRow(preset: $0, modality: .image, physicalMemoryBytes: physicalMemory) }
+                    ForEach(ImageModelPreset.all) { MediaModelRow(preset: $0, modality: .image, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Audio",
@@ -974,7 +978,7 @@ private struct MediaPane: View {
                     // The browser lists the FULL catalog — Kokoro is voice-mode
                     // only (out of `.all`, which the media panes offer) but is
                     // still a model the user can fetch from here.
-                    ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, physicalMemoryBytes: physicalMemory) }
+                    ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Video",
@@ -982,7 +986,7 @@ private struct MediaPane: View {
                     systemImage: "film",
                     tint: .indigo
                 ) {
-                    ForEach(VideoModelPreset.all) { MediaModelRow(preset: $0, modality: .video, physicalMemoryBytes: physicalMemory) }
+                    ForEach(VideoModelPreset.all) { MediaModelRow(preset: $0, modality: .video, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Music",
@@ -990,7 +994,7 @@ private struct MediaPane: View {
                     systemImage: "music.note",
                     tint: .orange
                 ) {
-                    ForEach(MusicModelPreset.all) { MediaModelRow(preset: $0, modality: .music, physicalMemoryBytes: physicalMemory) }
+                    ForEach(MusicModelPreset.all) { MediaModelRow(preset: $0, modality: .music, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Sound Effects",
@@ -998,7 +1002,15 @@ private struct MediaPane: View {
                     systemImage: "speaker.wave.3",
                     tint: .teal
                 ) {
-                    ForEach(SoundModelPreset.all) { MediaModelRow(preset: $0, modality: .sound, physicalMemoryBytes: physicalMemory) }
+                    ForEach(SoundModelPreset.all) { MediaModelRow(preset: $0, modality: .sound, memory: memory) }
+                }
+                ModelGroupSection(
+                    title: "3D",
+                    subtitle: "Photo to 3D: one picture in, a 3D Gaussian splat out.",
+                    systemImage: "cube.transparent",
+                    tint: .purple
+                ) {
+                    ForEach(Model3DModelPreset.modelBrowserCatalog) { MediaModelRow(preset: $0, modality: .mesh, memory: memory) }
                 }
             }
             .padding(16)
@@ -1038,7 +1050,7 @@ private struct ModelGroupSection<Content: View>: View {
     }
 }
 
-/// One row for any media preset (image/audio/video/music) — generic over
+/// One row for any media preset — generic over
 /// `MediaModelPreset` so the four modalities share this instead of four
 /// near-duplicate views. Download/progress/retry mirrors `BundleDownloadBar`.
 ///
@@ -1052,7 +1064,7 @@ private struct ModelGroupSection<Content: View>: View {
 private struct MediaModelRow<Preset: MediaModelPreset>: View {
     let preset: Preset
     let modality: MediaModality
-    let physicalMemoryBytes: UInt64
+    let memory: SystemMemoryInfo
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
     @State private var confirmDelete = false
@@ -1067,7 +1079,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     /// Soft signal only — shows a warning, never blocks downloading or using
     /// it (same "warn, don't gate" policy as the Recommended pane).
     private var meetsRequirements: Bool {
-        preset.meetsSystemRequirements(physicalMemoryBytes: physicalMemoryBytes)
+        preset.meetsSystemRequirements(memory: memory)
     }
 
     var body: some View {
@@ -1090,7 +1102,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
 
                 if !meetsRequirements {
                     Label(
-                        "Needs about \(preset.approxRAMGB) GB of RAM — your Mac has \(MemoryInfo.format(Int64(physicalMemoryBytes)))",
+                        "Needs about \(preset.approxRAMGB) GB of RAM — your Mac can give models about \(memory.usableLabel)",
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.app(.caption2).weight(.medium))
@@ -1118,6 +1130,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .remoteModelContextMenu(repoId: bundle.primaryRepo, title: preset.name, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -1500,6 +1513,7 @@ private struct ModelBrowserRow: View {
         .padding(.horizontal, ModelBrowserMetrics.rowPaddingH)
         .padding(.vertical, 6)
         .opacity(disabled ? 0.4 : 1.0)
+        .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -1607,8 +1621,8 @@ private struct ModelBrowserRow: View {
                 HStack(spacing: 6) {
                     if let usable = usableModel {
                         let use = ModelUseState.resolve(
-                            selected: appState.selectedModelPath == usable.path,
-                            serverStatus: server.status
+                            path: usable.path, selectedPath: appState.selectedModelPath,
+                            serverStatus: server.status, rows: server.allModels
                         )
                         if use == .idle {
                             UseModelButton(path: usable.path, name: usable.name)
@@ -1658,17 +1672,15 @@ private struct ModelBrowserRow: View {
                     .font(.app(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Button {
-                // A bundle download's task is keyed by the BUNDLE id — a
-                // per-repo cancel would only wipe state, not stop the loop.
-                if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
-                appState.refreshModels()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Cancel download")
+            // A bundle download's task is keyed by the BUNDLE id — a per-repo
+            // pause or cancel would only touch state, not stop the loop.
+            TransferControls(paused: false,
+                             onPause: { if let b = mediaBundle { downloads.pauseBundle(b) } else { downloads.pause(model.id) } },
+                             onResume: {},
+                             onCancel: {
+                                 if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
+                                 appState.refreshModels()
+                             })
         }
     }
 
@@ -2021,8 +2033,8 @@ private struct LocalModelRow: View {
 
     private var useState: ModelUseState {
         ModelUseState.resolve(
-            selected: appState.selectedModelPath == model.path,
-            serverStatus: server.status
+            path: model.path, selectedPath: appState.selectedModelPath,
+            serverStatus: server.status, rows: server.allModels
         )
     }
 
@@ -2038,7 +2050,9 @@ private struct LocalModelRow: View {
         let socket = model.quantFile == nil
             ? DrafterGems.badge(override, modelDir: model.path, hasMtpHead: model.hasMtpHead, options: appState.serverOptions)
             : SocketBadge(stone: nil, skull: false)
-        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, socket: socket)
+        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
+                                                   engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
+                                                   socket: socket)
     }
 
     private func revealInFinder() {
@@ -2063,93 +2077,97 @@ private struct LocalModelRow: View {
         appState.refreshModels()
     }
 
+    private var rowInfo: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                // The READABLE name. `displayLabel` (the repo id, plus a
+                // quant suffix so two quants of one GGUF repo are two
+                // distinguishable rows) survives as the subtext below —
+                Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
+                    .font(.app(.callout).weight(.medium))
+                    .lineLimit(1)
+                // Drafter checkpoints are real, supported models — they
+                // just aren't loadable as a target on their own. Show a
+                // distinct badge instead of the red "unsupported" warning
+                // that the generic check would otherwise render.
+                // A folder that cannot load says so on the row itself. The
+                // alternative — hiding it — is how two junk folders sat in
+                // this library unnoticed while the server registered both.
+                if let defect = model.defect {
+                    Text(L10n.text(defect.label))
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .help(L10n.text(defect.explanation))
+                }
+                if model.kind == .drafter {
+                    Text("Drafter")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
+                }
+            }
+            // The id itself, under the readable name.
+            Text(L10n.text(model.displayLabel))
+                .font(.app(.caption2))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            // Metadata caption: params · quant · architecture · engine, so
+            // the row actually tells the user what the model is — previously
+            // it was just a name and a delete button.
+            HStack(spacing: 6) {
+                // For a broken folder the architecture summary is noise —
+                // what it IS matters less than why it cannot load.
+                Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
+                    .font(.app(.caption2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                // Capability icons mirror the search rows.
+                if model.hasVision {
+                    Image(systemName: "eye")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Vision (image input)")
+                }
+                if model.hasToolCalling {
+                    Image(systemName: "wrench")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Tool calling")
+                }
+                // Only flag genuinely unsupported architectures. Drafters
+                // declare `gemma4_assistant` (not in supportedModelTypes)
+                // intentionally — the badge above already explains them.
+                if case .localCopy = downloads.updateChecks[model.id]?.result {
+                    Text("Local copy")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                }
+                if model.kind != .drafter, !model.isSupportedArchitecture {
+                    Text("Unsupported")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.red.opacity(0.8))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Button { card = cardRequest } label: {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    // The READABLE name. `displayLabel` (the repo id, plus a
-                    // quant suffix so two quants of one GGUF repo are two
-                    // distinguishable rows) survives as the subtext below —
-                    Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
-                        .font(.app(.callout).weight(.medium))
-                        .lineLimit(1)
-                    // Drafter checkpoints are real, supported models — they
-                    // just aren't loadable as a target on their own. Show a
-                    // distinct badge instead of the red "unsupported" warning
-                    // that the generic check would otherwise render.
-                    // A folder that cannot load says so on the row itself. The
-                    // alternative — hiding it — is how two junk folders sat in
-                    // this library unnoticed while the server registered both.
-                    if let defect = model.defect {
-                        Text(L10n.text(defect.label))
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.15), in: Capsule())
-                            .help(L10n.text(defect.explanation))
-                    }
-                    if model.kind == .drafter {
-                        Text("Drafter")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.purple)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.15), in: Capsule())
-                            .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
-                    }
-                }
-                // The id itself, under the readable name.
-                Text(L10n.text(model.displayLabel))
-                    .font(.app(.caption2))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                // Metadata caption: params · quant · architecture · engine, so
-                // the row actually tells the user what the model is — previously
-                // it was just a name and a delete button.
-                HStack(spacing: 6) {
-                    // For a broken folder the architecture summary is noise —
-                    // what it IS matters less than why it cannot load.
-                    Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
-                        .font(.app(.caption2))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    // Capability icons mirror the search rows.
-                    if model.hasVision {
-                        Image(systemName: "eye")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Vision (image input)")
-                    }
-                    if model.hasToolCalling {
-                        Image(systemName: "wrench")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Tool calling")
-                    }
-                    // Only flag genuinely unsupported architectures. Drafters
-                    // declare `gemma4_assistant` (not in supportedModelTypes)
-                    // intentionally — the badge above already explains them.
-                    if case .localCopy = downloads.updateChecks[model.id]?.result {
-                        Text("Local copy")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                            .help("Not on Hugging Face under this name, so there is nothing to update from.")
-                    }
-                    if model.kind != .drafter, !model.isSupportedArchitecture {
-                        Text("Unsupported")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.red.opacity(0.8))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.red.opacity(0.12), in: Capsule())
-                    }
-                }
-            }
-            .contentShape(Rectangle())
+                rowInfo
             }
             .buttonStyle(.plain)
             .disabled(cardRequest == nil)
@@ -2170,15 +2188,16 @@ private struct LocalModelRow: View {
             // replaced by an In-use badge rather than merely greyed out, so the
             // click produces visible feedback.
             HStack(spacing: 6) {
-                if model.isChatPickable {
+                switch ModelRowActions.useKind(for: model, rows: appState.server.allModels) {
+                case .chat:
                     if useState == .idle {
                         UseModelButton(path: model.path, name: model.name)
                     } else {
                         ModelUseBadge(state: useState)
                     }
-                } else if isDecisionModelType(model.modelType) {
+                case .decision:
                     UseDecisionModelButton(path: model.path, name: model.name)
-                } else if let modality = MediaModality(modelType: model.modelType) {
+                case .media(let modality):
                     // A media checkpoint is a real, loadable, servable model —
                     // it just is not a CHAT model, and until now that meant the
                     // only verb the browser offered for it was Delete. This
@@ -2188,8 +2207,10 @@ private struct LocalModelRow: View {
                     // opens the pane that owns the model instead, and lets the
                     // pane load it the way it always has.
                     UseMediaModelButton(modality: modality, name: model.name)
+                case nil:
+                    EmptyView()
                 }
-                if let check = updateCheck, case .update(let update) = check.result {
+                if !model.isDownloading, let check = updateCheck, case .update(let update) = check.result {
                     Button {
                         if update.replaces > 0 { confirmReplace = check } else { applyUpdate(check) }
                     } label: {
@@ -2199,7 +2220,11 @@ private struct LocalModelRow: View {
                     .buttonStyle(.plain)
                     .font(.app(.callout))
                     .disabled(downloads.downloads[check.repo]?.status == .downloading)
-                    .help("Update from \(check.repo): \(update.files) file\(update.files == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file))")
+                    .help(L10n.format(update.files == 1
+                                      ? "Update from %@: %lld file, %@"
+                                      : "Update from %@: %lld files, %@",
+                                      check.repo, Int64(update.files),
+                                      ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file)))
                 }
                 if model.isChatPickable {
                     Button { settings = settingsRequest } label: {
@@ -2221,16 +2246,31 @@ private struct LocalModelRow: View {
                         Text(verbatim: live.state.percentFormatted)
                             .font(.app(.caption).monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button { downloads.cancel(live.repoId) } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.app(.callout))
-                        .help("Cancel download")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        TransferControls(paused: false,
+                                         onPause: { downloads.pause(live.repoId) },
+                                         onResume: {},
+                                         onCancel: { downloads.cancel(live.repoId) })
+                            .font(.app(.callout))
                     } else {
                         ProgressView().controlSize(.small)
                     }
+                } else if ModelRowActions.showsResume(model) {
+                    Button { downloads.resume(model) { appState.refreshModels() } } label: {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .foregroundStyle(.tint)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Resume this download")
+                    Button { confirmDelete = true } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Delete this broken folder")
                 } else if ModelRowActions.showsLock(model, unlocked: unlocked) {
                     // Locked, not read-only. This slot used to hold an `Image`
                     // of an external-drive/cloud glyph nobody could read, which
@@ -2328,7 +2368,14 @@ private struct LocalModelRow: View {
                 .font(.app(.body)) }
             Divider()
             if let live = ModelRowActions.transfer(for: model, in: downloads.downloads) {
+                Button { downloads.pause(live.repoId) } label: { Text("Pause Download")
+                    .font(.app(.body)) }
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
+                    .font(.app(.body)) }
+            } else if ModelRowActions.showsResume(model) {
+                Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
+                    .font(.app(.body)) }
+                Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
                     .font(.app(.body)) }
             } else if ModelRowActions.showsTrash(model, unlocked: unlocked) {
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
@@ -2372,7 +2419,7 @@ private struct ActiveDownloadRow: View {
                     .font(.app(.callout).weight(.medium))
                     .lineLimit(1)
 
-                if state.status == .downloading, !state.statusText.isEmpty {
+                if state.status == .downloading || state.status == .paused, !state.statusText.isEmpty {
                     Text("[\(state.fileIndex)/\(state.fileCount)] \(state.statusText)")
                         .font(.app(.caption))
                         .foregroundStyle(.secondary)
@@ -2387,7 +2434,7 @@ private struct ActiveDownloadRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if state.status == .downloading {
+            if state.status == .downloading || state.status == .paused {
                 HStack(spacing: 4) {
                     VStack(alignment: .trailing, spacing: 1) {
                         ProgressView(value: state.progress)
@@ -2396,20 +2443,18 @@ private struct ActiveDownloadRow: View {
                             .font(.app(.caption2).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Button {
-                        downloads.cancel(repoId)
-                        appState.refreshModels()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel download")
+                    TransferControls(paused: state.status == .paused,
+                                     onPause: { downloads.pause(repoId) },
+                                     onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
+                                     onCancel: {
+                                         downloads.cancel(repoId)
+                                         appState.refreshModels()
+                                     })
                 }
-                .frame(width: 116, alignment: .trailing)
+                .frame(width: 136, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
-                    downloads.start(repoId: repoId) { appState.refreshModels() }
+                    downloads.retry(repoId: repoId) { appState.refreshModels() }
                 } label: { Text(L10n.text(downloads.hasPartialDownload(repoId) ? "Resume" : "Retry"))
                     .font(.app(.body)) }
                 .font(.app(.callout))
@@ -2419,5 +2464,53 @@ private struct ActiveDownloadRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+    }
+}
+
+/// Right-click menu for rows whose model may not be on this Mac yet
+/// (Recommended, Discover, Media): only actions that need no local folder.
+private struct RemoteModelContextMenu: ViewModifier {
+    let repoId: String
+    let title: String
+    @Binding var card: ModelCardRequest?
+
+    func body(content: Content) -> some View {
+        let actions = ModelRowActions.remoteActions(for: ModelCardRequest(repoId: repoId, title: title))
+        content
+            .contentShape(Rectangle())
+            .contextMenu {
+                ForEach(actions, id: \.self) { action in
+                    switch action {
+                    case .modelDetails(let request):
+                        Button {
+                            card = request
+                        } label: {
+                            Text("Model Details\u{2026}")
+                                .font(.app(.body))
+                        }
+                    case .openOnHuggingFace(let url):
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Text("Open on Hugging Face")
+                                .font(.app(.body))
+                        }
+                    case .copyModelId(let id):
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(id, forType: .string)
+                        } label: {
+                            Text("Copy Model ID")
+                                .font(.app(.body))
+                        }
+                    }
+                }
+            }
+    }
+}
+
+private extension View {
+    func remoteModelContextMenu(repoId: String, title: String, card: Binding<ModelCardRequest?>) -> some View {
+        modifier(RemoteModelContextMenu(repoId: repoId, title: title, card: card))
     }
 }

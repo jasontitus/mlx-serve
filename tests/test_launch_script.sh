@@ -1,15 +1,18 @@
 #!/bin/bash
-# GET /launch: the web console's Code Launcher. The page shows
-# `curl -fsSL <server>/launch?agent=<a>&model=<id> | sh`; the script must write
-# the agent's configs on the machine that runs it and start the agent against
-# the host the request reached.
+# test_launch_script.sh — GET /launch, the web console's Code Launcher (`curl -fsSL <server>/launch?agent=<a>&model=<id>
+# | sh`): unknown or unoffered agent 400, unknown model 404, a quote-breaking Host or `base` 400; the script's base URL
+# is the console's `base` (scheme + path prefix kept) else the Host reached, and it parses (`sh -n`). Piped to `sh`
+# with fake agents it writes pi's models.json + settings + skill link and starts pi; a rerun keeps an edited skill and
+# settings; opencode starts standalone. On a terminal (`expect`) the agent's stdin is the terminal device,
+# never a reopened /dev/tty.
 #
-# FULLY HERMETIC: the models are stub dirs holding a config.json (nothing
-# loads), the agents and the login shell are fakes on PATH, HOME is scratch.
+#   ./tests/test_launch_script.sh [port]   # MLX_SERVE_BIN picks the binary
 #
-# Usage: ./tests/test_launch_script.sh [port]
+# FULLY HERMETIC: stub models, fake agents + login shell on PATH, scratch HOME. Hermetic twins: `served launch script`,
+# pickEntry, webLaunchable, launchBaseUrl.
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
 
 PORT=${1:-8133}
 BASE="http://127.0.0.1:$PORT"
@@ -22,8 +25,8 @@ TOTAL=0
 
 T=$(mktemp -d)
 mkdir -p "$T/root/org/chat-a" "$T/root/org/chat-b" "$T/home" "$T/bin" "$T/server-home"
-printf '{"model_type":"qwen3"}' > "$T/root/org/chat-a/config.json"
-printf '{"model_type":"qwen3"}' > "$T/root/org/chat-b/config.json"
+printf '{"model_type":"qwen3","max_position_embeddings":32768}' > "$T/root/org/chat-a/config.json"
+printf '{"model_type":"qwen3","max_position_embeddings":32768}' > "$T/root/org/chat-b/config.json"
 
 # A login shell that keeps PATH (a real zsh -l reorders it), and agents that
 # record how they were started.
@@ -39,8 +42,7 @@ echo "dir=$PI_CODING_AGENT_DIR url=$MLX_SERVE_URL tty=$(tty) args=$*" > "$HOME/a
 EOF
 cat > "$T/bin/opencode" <<'EOF'
 #!/bin/sh
-[ "$1" = --version ] && { echo "2.1.0"; exit 0; }
-echo "xdg=$XDG_CONFIG_HOME args=$*" > "$HOME/agent.out"
+echo "args=$*" > "$HOME/agent.out"
 EOF
 chmod +x "$T/bin/"*
 
@@ -48,11 +50,7 @@ HOME="$T/server-home" "$BIN" serve --host 127.0.0.1 --port "$PORT" --model-dir "
 SERVER_PID=$!
 cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
-for i in $(seq 1 30); do
-    curl -sf "$BASE/health" >/dev/null 2>&1 && break
-    [ "$i" -eq 30 ] && { echo "FAIL: server did not start"; cat "$T/server.log"; exit 1; }
-    sleep 1
-done
+srv_wait_health "$BASE" 30 1 || { echo "FAIL: server did not start"; cat "$T/server.log"; exit 1; }
 
 run_test() {
     TOTAL=$((TOTAL+1))
@@ -112,15 +110,13 @@ else
     run_test "edited skill and settings kept, default model picked" FAIL "$(cat "$T/run.log")"
 fi
 
-echo "[5] opencode2: v2 binary resolved in the login shell"
-launch "agent=opencode2&model=org%2Fchat-a"
+echo "[5] opencode: started standalone"
+launch "agent=opencode&model=org%2Fchat-a"
 OUT=$(cat "$T/home/agent.out" 2>/dev/null)
-if echo "$OUT" | grep -q 'xdg=.*/.mlx-serve/opencode2 args=--standalone' \
-    && grep -q "\"metricsUrl\":\"$BASE/metrics.json\"" "$T/home/.mlx-serve/opencode2/opencode/cli.json" 2>/dev/null \
-    && [ -f "$T/home/.mlx-serve/opencode2/opencode/plugins/mlx-serve/tui.tsx" ]; then
-    run_test "opencode 2.x started standalone with cli.json + plugin" PASS
+if echo "$OUT" | grep -q '^args=--standalone' && [ ! -e "$T/home/.mlx-serve/opencode" ]; then
+    run_test "opencode started standalone, nothing written for it" PASS
 else
-    run_test "opencode 2.x started standalone with cli.json + plugin" FAIL "$OUT $(cat "$T/run.log")"
+    run_test "opencode started standalone, nothing written for it" FAIL "$OUT $(cat "$T/run.log")"
 fi
 
 echo "[6] piped to sh on a terminal, the agent gets the terminal itself as stdin"

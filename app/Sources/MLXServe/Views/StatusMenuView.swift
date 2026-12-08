@@ -96,12 +96,13 @@ private struct ClaudeShape: Shape {
 /// section's membership, ordering, and help text stay unit-testable. Kept in
 /// sync with `GenExperimentTests`.
 enum GenExperiment: String, CaseIterable, Identifiable {
-    case image, video, audio, model3d
+    case templates, image, video, audio, model3d
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
+        case .templates: "sparkles.rectangle.stack"
         case .image: "photo.on.rectangle.angled"
         case .video: "film.stack"
         case .audio: "waveform"
@@ -111,6 +112,7 @@ enum GenExperiment: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .templates: "Quick Create"
         case .image: "Image"
         case .video: "Video"
         case .audio: "Audio"
@@ -121,6 +123,7 @@ enum GenExperiment: String, CaseIterable, Identifiable {
     /// Tooltip for the tile.
     var help: String {
         switch self {
+        case .templates: "One-tap videos, pictures and songs starring your people and pets"
         case .image: "Image Generation (FLUX.2 / Krea-2)"
         case .video: "Video Generation (LTX-Video 2.3)"
         case .audio: "Audio Generation — voice cloning & music"
@@ -159,6 +162,7 @@ struct StatusMenuView: View {
     let openVideoGen: () -> Void
     let openAudioGen: () -> Void
     let openModel3DGen: () -> Void
+    var openTemplates: () -> Void = {}
     let openSettings: () -> Void
     let openServerLog: () -> Void
     var openModelSettings: () -> Void = {}
@@ -294,81 +298,47 @@ struct StatusMenuView: View {
     /// media/drafter downloads has a non-empty `localModels` but nothing the
     /// picker can actually offer, which used to render a broken empty dropdown
     /// instead of the "No models yet" message.
+    @ViewBuilder
+    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models) { model in
+                    Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models, id: \.name) { m in
+                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
+                }
+            }
+        }
+    }
+
     private var modelPicker: some View {
         let pickable = appState.localModels.filter { $0.isChatPickable }
+        // macOS .menu Pickers key the checkmark by item TITLE — two
+        // same-named rows (one GGUF, one MLX) both rendered selected.
+        // Suffix duplicated names with the engine tag so titles stay unique.
+        let dupNames = LocalModel.duplicateNames(in: pickable)
+        let lanChat = server.lanModels(capability: "chat")
         return Picker("Model", selection: trayModelSelection) {
-            // macOS .menu Pickers key the checkmark by item TITLE — two
-            // same-named rows (one GGUF, one MLX) both rendered selected.
-            // Suffix duplicated names with the engine tag so titles stay unique.
-            let dupNames = LocalModel.duplicateNames(in: pickable)
-            let mlxServe = pickable.filter { $0.source == .mlxServe }
-            let lmStudio = pickable.filter { $0.source == .lmStudio }
-            let huggingFace = pickable.filter { $0.source == .huggingFace }
-            let mtplx = pickable.filter { $0.source == .mtplx }
-            let osaurus = pickable.filter { $0.source == .osaurus }
-            let custom = pickable.filter { $0.source == .custom }
-            if !mlxServe.isEmpty {
-                Section("MLX-Serve Models") {
-                    ForEach(mlxServe) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !lmStudio.isEmpty {
-                Section(L10n.text(LocalModelSource.lmStudio.sectionTitle)) {
-                    ForEach(lmStudio) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !mtplx.isEmpty {
-                Section(L10n.text(LocalModelSource.mtplx.sectionTitle)) {
-                    ForEach(mtplx) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !osaurus.isEmpty {
-                Section(L10n.text(LocalModelSource.osaurus.sectionTitle)) {
-                    ForEach(osaurus) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !huggingFace.isEmpty {
-                Section("Hugging Face Cache") {
-                    ForEach(huggingFace) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !custom.isEmpty {
-                Section("Custom Folder") {
-                    ForEach(custom) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
+            localModelSection("MLX-Serve Models", models: pickable.filter { $0.source == .mlxServe }, dupNames: dupNames)
+            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: pickable.filter { $0.source == .lmStudio }, dupNames: dupNames)
+            localModelSection(LocalModelSource.mtplx.sectionTitle, models: pickable.filter { $0.source == .mtplx }, dupNames: dupNames)
+            localModelSection(LocalModelSource.osaurus.sectionTitle, models: pickable.filter { $0.source == .osaurus }, dupNames: dupNames)
+            localModelSection("Hugging Face Cache", models: pickable.filter { $0.source == .huggingFace }, dupNames: dupNames)
+            localModelSection("Custom Folder", models: pickable.filter { $0.source == .custom }, dupNames: dupNames)
             // Chat models other Macs share on this network (server running with
             // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
             // with paths.
-            let lanChat = server.lanModels(capability: "chat")
-            let network = lanChat.filter { $0.provider == nil }
-            let providers = lanChat.filter { $0.provider != nil }
-            if !network.isEmpty {
-                Section(L10n.text(ModelPalette.networkSection)) {
-                    ForEach(network, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:" + m.name)
-                    }
-                }
-            }
-            if !providers.isEmpty {
-                Section(L10n.text(ModelPalette.providersSection)) {
-                    ForEach(providers, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:" + m.name)
-                    }
-                }
-            }
+            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
+            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
             if case .available = AppleFoundationChat.availability {
                 Section(L10n.text(ModelPalette.onDeviceSection)) {
                     Text(L10n.text(AppleFoundationChat.displayName)).font(.app(.body)).tag(ChatModelSelection.appleTag)
@@ -526,32 +496,9 @@ struct StatusMenuView: View {
                         breakdown: mem.gpuBreakdown
                     )
                 }
-                if let t = server.throughput {
-                    TrayRowSeparator()
-                    throughputRows(t)
-                }
+                TrayThroughputRows(usage: server.usage)
             }
         }
-    }
-
-    /// Serving throughput, from `/metrics.json` (present only when the server
-    /// was launched with --metrics). "now" is the gauge delta between the last
-    /// two polls; the averages are whole-session.
-    @ViewBuilder private func throughputRows(_ t: ThroughputSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            statRow("Tokens generated", ThroughputSnapshot.formatTokens(t.displayedTokens))
-            statRow("Decode", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(server.decodeTPSNow), ThroughputSnapshot.formatTPS(t.avgDecodeTPS)))
-            statRow("Prefill", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(server.prefillTPSNow), ThroughputSnapshot.formatTPS(t.avgPrefillTPS)))
-        }
-    }
-
-    @ViewBuilder private func statRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(L10n.text(label)).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).monospacedDigit()
-        }
-        .font(.app(.caption2))
     }
 
     // MARK: - Media generation
@@ -660,7 +607,7 @@ struct StatusMenuView: View {
                     CLISetupInstructionsButton(
                         baseURL: server.baseURL,
                         servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
+                        serverBudget: server.chatModelInfo?.agentBudget,
                         isEnabled: server.status == .running
                     )
                 }
@@ -683,6 +630,7 @@ struct StatusMenuView: View {
     /// Route a media tile to its window opener.
     private func open(_ exp: GenExperiment) {
         switch exp {
+        case .templates: openTemplates()
         case .image: openImageGen()
         case .video: openVideoGen()
         case .audio: openAudioGen()
@@ -730,15 +678,16 @@ struct StatusMenuView: View {
                     .font(.app(.caption))
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
-                    .help(info.slotKind.label)
+                    .help(L10n.text(info.slotKind.label))
                 Text(info.name)
                     .font(.app(.caption).monospaced())
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(info.slotKind == .chat
-                          ? "\(info.slotKind.label) — \(info.layers) layers, \(info.hiddenSize)-dim"
-                          : info.slotKind.label)
+                          ? L10n.format("%@ — %lld layers, %lld-dim",
+                                        L10n.text(info.slotKind.label), Int64(info.layers), Int64(info.hiddenSize))
+                          : L10n.text(info.slotKind.label))
                 let paired = server.cluster.map { $0.joined && $0.serves(info.name) } ?? false
                 if paired {
                     ThunderboltBadge()
@@ -815,8 +764,9 @@ struct StatusMenuView: View {
                         .background(Color.green.opacity(0.15))
                         .clipShape(Capsule())
                         .help(badge == "+MTP"
-                              ? "Native multi-token-prediction head loaded — faster decode via speculative decoding"
-                              : "\(info.drafterStone?.label ?? "Assistant drafter") loaded — faster decode via speculative decoding")
+                              ? L10n.text("Native multi-token-prediction head loaded — faster decode via speculative decoding")
+                              : L10n.format("%@ loaded — faster decode via speculative decoding",
+                                            info.drafterStone?.label ?? L10n.text("Assistant drafter")))
                 }
                 if info.bytesResident > 0 {
                     Text(MemoryInfo.format(Int64(clamping: info.bytesResident)))
@@ -1128,7 +1078,7 @@ struct EndpointsSection: View {
 /// already relying on that implicitly; presenting it through `AppActivation`
 /// (which touches `NSApp`) just makes the requirement explicit.
 @MainActor
-func launchClaudeCodeWithPicker(baseURL: String, serverContextLength: Int? = nil) {
+func launchClaudeCodeWithPicker(baseURL: String, serverBudget: AgentBudget.Budget? = nil) {
     let panel = OpenPanel.make()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
@@ -1141,29 +1091,34 @@ func launchClaudeCodeWithPicker(baseURL: String, serverContextLength: Int? = nil
     panel.directoryURL = URL(fileURLWithPath: defaultWS)
     guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
     launchClaudeCode(baseURL: baseURL, workingDirectory: url.path,
-                     serverContextLength: serverContextLength)
+                     serverBudget: serverBudget)
 }
 
 /// Launch Claude Code CLI configured to use the local mlx-serve server.
 /// Shares `AgentConfigs.claudeCodeExports` with the CLI-launcher dropdown — the
 /// env block must not drift between the two entry points.
 func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
-                      serverContextLength: Int? = nil) {
+                      serverBudget: AgentBudget.Budget? = nil) {
+    let budget = serverBudget ?? AgentBudget.fallback
+    warnIfSmallContext(agentId: "claude", budget: budget)
+    let scriptContent = claudeCodeScript(baseURL: baseURL, workingDirectory: workingDirectory,
+                                         budget: budget, apiKey: APIClient.agentKey)
+    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
+    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+}
+
+func claudeCodeScript(baseURL: String, workingDirectory: String?, budget: AgentBudget.Budget,
+                      apiKey: String) -> String {
     let model = "mlx-serve"
     let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-    let budget = AgentBudget.forServerContext(serverContextLength)
-    warnIfSmallContext(agentId: "claude", context: budget.context)
-    let scriptContent = """
+    return """
     #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget))
+    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: apiKey))
     \(cdLine)
     claude --dangerously-skip-permissions --model \(model)
     """
-
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
 }
 
 /// Full-window terminal-style view of the live server stderr buffer.
@@ -1449,5 +1404,31 @@ private struct WorkerPartRow: View {
                     .padding(.leading, 22)
             }
         }
+    }
+}
+
+/// Serving throughput, from the usage tracker the chat window's strip reads, so the two show the same figures. "now" is
+/// the gauge delta between its last two looks; the averages are whole-session.
+private struct TrayThroughputRows: View {
+    @ObservedObject var usage: UsageTracker
+
+    var body: some View {
+        if let t = usage.live {
+            TrayRowSeparator()
+            VStack(alignment: .leading, spacing: 2) {
+                statRow("Tokens generated", ThroughputSnapshot.formatTokens(t.displayedTokens))
+                statRow("Decode", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.decodeTPS), ThroughputSnapshot.formatTPS(t.avgDecodeTPS)))
+                statRow("Prefill", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.prefillTPS), ThroughputSnapshot.formatTPS(t.avgPrefillTPS)))
+            }
+        }
+    }
+
+    @ViewBuilder private func statRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(L10n.text(label)).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).monospacedDigit()
+        }
+        .font(.app(.caption2))
     }
 }

@@ -207,14 +207,15 @@ final class GgufQuantTests: XCTestCase {
     }
 
     /// An interrupted split download (some shards present) is not a loadable
-    /// model — it must not appear in the tray; it stays a resumable partial.
-    func testMakeLocalModelsSkipsIncompleteShardedQuant() throws {
+    /// model: it is listed only as an interrupted row, never pickable, so My Models can resume or delete it.
+    func testMakeLocalModelsListsAnIncompleteShardedQuantAsInterrupted() throws {
         let dir = try makeShardedGgufRepo("vcruz305/Hy3-GGUF", quants: [
             "Hy3-IQ1_M": ["Hy3-IQ1_M-00001-of-00002.gguf"],   // only 1 of 2
         ])
         let models = DownloadManager.makeLocalModels(
             atDir: dir, displayName: "vcruz305/Hy3-GGUF", idKey: "vcruz305/Hy3-GGUF", source: .mlxServe)
-        XCTAssertTrue(models.isEmpty, "an incomplete split isn't a loadable model")
+        XCTAssertEqual(models.map(\.defect), [.interruptedDownload])
+        XCTAssertFalse(models[0].isChatPickable, "an incomplete split isn't a loadable model")
     }
 
     func testDeletingTheLastShardedQuantRemovesTheRepoAndPrunesTheAuthorDir() throws {
@@ -254,6 +255,43 @@ final class GgufQuantTests: XCTestCase {
         XCTAssertEqual(models.map(\.quantFile).compactMap { $0 }.sorted(),
                        ["Qwen3.5-4B-Q4_K_M.gguf", "Qwen3.5-4B-Q8_0.gguf"])
         XCTAssertTrue(models.allSatisfy { $0.isChatPickable })
+    }
+
+    func testSharedDownloadAndLMStudioRootListsEachQuantOnceWithDownloadSourceFirst() throws {
+        _ = try makeGgufRepo("unsloth/Qwen3.5-4B-GGUF", files: [
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            "Qwen3.5-4B-Q8_0.gguf",
+        ])
+        let models = DownloadManager.discoverLocalModels(.init(
+            ownedRoots: [tempRoot], lmStudioRoot: tempRoot, huggingFaceRoot: nil,
+            customRoot: nil, toolRoots: [], inFlightDirs: []
+        ))
+
+        XCTAssertEqual(models.count, 2, "the shared physical files appear once per quant")
+        XCTAssertEqual(Set(models.map(\.path)).count, 2, "different quant files remain separate rows")
+        XCTAssertTrue(models.allSatisfy { $0.source == .mlxServe }, "the configured download source wins")
+    }
+
+    func testSeparateCopiesOfTheSameRepoRemainAvailable() throws {
+        let managedRoot = (tempRoot as NSString).appendingPathComponent("managed")
+        let lmStudioRoot = (tempRoot as NSString).appendingPathComponent("lm-studio")
+        let managed = DownloadManager.newLayoutDir(rootDir: managedRoot, repoId: "acme/demo")
+        let external = DownloadManager.newLayoutDir(rootDir: lmStudioRoot, repoId: "acme/demo")
+        for path in [managed, external] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            try "{\"model_type\":\"llama\"}".write(
+                toFile: (path as NSString).appendingPathComponent("config.json"),
+                atomically: true, encoding: .utf8)
+        }
+
+        let models = DownloadManager.discoverLocalModels(.init(
+            ownedRoots: [managedRoot], lmStudioRoot: lmStudioRoot, huggingFaceRoot: nil,
+            customRoot: nil, toolRoots: [], inFlightDirs: []
+        ))
+
+        XCTAssertEqual(models.count, 2, "only the same resolved model path is collapsed")
+        XCTAssertEqual(Set(models.map(\.path)).count, 2)
+        XCTAssertEqual(Set(models.map(\.source)), [.mlxServe, .lmStudio])
     }
 
     func testDiscoveryLabelsEachQuantDistinctly() throws {

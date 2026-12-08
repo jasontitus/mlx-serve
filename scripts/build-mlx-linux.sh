@@ -16,7 +16,7 @@
 # (mlx-omarchy: upstream MLX + the Honeykrisp Vulkan backend overlay + patches),
 # prepared ONCE with `cd <mlx-omarchy checkout> && scripts/prepare-mlx.sh`.
 #
-# mlx-c is the pinned submodule lib/mlxc-src (56b2d39), built against the
+# mlx-c is the pinned submodule lib/mlxc-src, built against the
 # installed MLX headers with MLX_C_USE_SYSTEM_MLX=ON — exactly the binding
 # target the macOS build stages from the same submodule.
 #
@@ -79,19 +79,6 @@ done
 }
 mkdir -p "$WORK"
 
-# ── libjinja for Linux (ELF objects; the committed libjinja.a is Mach-O) ──
-echo "== build lib/jinja_cpp/libjinja-linux.a"
-mkdir -p "$WORK/jinja"
-for f in caps lexer parser runtime jinja_string value jinja_wrapper; do
-  "$ZIG" c++ -std=c++17 -O2 -DNDEBUG ${ZIG_CPU:+-mcpu=$ZIG_CPU} -I "$ROOT/lib/jinja_cpp" \
-    -c "$ROOT/lib/jinja_cpp/$f.cpp" -o "$WORK/jinja/$f.o"
-done
-# Deterministic, and replaced only when its bytes change: zig keys a linked archive on the
-# file itself, so rewriting an identical one recompiles all of mlx-serve.
-rm -f "$WORK/libjinja-linux.a"
-ar rcsD "$WORK/libjinja-linux.a" "$WORK/jinja/"*.o
-cmp -s "$WORK/libjinja-linux.a" "$ROOT/lib/jinja_cpp/libjinja-linux.a" || cp "$WORK/libjinja-linux.a" "$ROOT/lib/jinja_cpp/"
-
 # Idempotent: the stage stamp names every input (pins, backend, GPU targets, the
 # patches and this script), so a matching stage (a CI cache hit) skips the build.
 WANT="mlx=$MLX_COMMIT mlxc=$(git -C "$MLXC_SRC" rev-parse HEAD) target=$MLX_VERSION backend=$MLX_BACKEND cuda_arch=${MLX_CUDA_ARCHITECTURES:-native} inputs=$(cat "$ROOT"/patches/mlx*.patch "${BASH_SOURCE[0]}" | sha256sum | cut -c1-12)"
@@ -101,12 +88,6 @@ if [[ "$MLX_COMMIT" != unknown && -f "$STAGE/lib/libmlx.so" && -f "$STAGE/lib/li
 fi
 
 if [[ "$MLX_BACKEND" == cuda ]]; then
-  echo "== patch mlx: CUDA LRU thrashing check counts consecutive misses"
-  if grep -q 'any hit resets it' "$MLX_SOURCE/mlx/backend/cuda/lru_cache.h"; then
-    echo "   lru cache: already applied"
-  else
-    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-lru-consecutive-misses.patch"
-  fi
   echo "== patch mlx: CUDA fused attention at head dims 256 and 512"
   if grep -q 'load_lane_row' "$MLX_SOURCE/mlx/backend/cuda/scaled_dot_product_attention.cu"; then
     echo "   sdpa: already applied"
@@ -118,12 +99,6 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
     echo "   qmm: already applied"
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-read-weights-once.patch"
-  fi
-  echo "== patch mlx: CUDA sorted expert gather (upstream #4554)"
-  if grep -q 'gather_qmm_rhs_sm80' "$MLX_SOURCE/mlx/backend/cuda/quantized/quantized.cpp"; then
-    echo "   gather qmm rhs: already applied"
-  else
-    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-gather-qmm-rhs.patch"
   fi
   echo "== patch mlx: CUDA mat-vec rows kernel (GB10 default, MLX_CUDA_QMV_MAX_ROWS)"
   if grep -q 'qmv_rows_kernel' "$MLX_SOURCE/mlx/backend/cuda/quantized/qmm/qmv.cu"; then
@@ -188,17 +163,21 @@ else
 fi
 
 # ── 2. Build mlx-c against the fork's installed MLX ─────────────────────
-echo "== patch mlx-c for the fork's gather_qmm signature"
-if grep -q 'global_scale: no C ABI surface yet' "$MLXC_SRC/mlx/c/ops.cpp"; then
-  echo "   gather_qmm: already applied"
+echo "== patch mlx-c for the fork's C++ signatures"
+# The files a patch touches are reset first, so an edited patch replaces the old one in a tree that built before.
+# The window_size shim only fits a mlx whose fast.h has the parameter; an older fork's sdpa takes the mask directly.
+if grep -q 'int window_size' "$WORK/mlx-prefix/include/mlx/fast.h"; then
+  SDPA_PATCH=mlxc-sdpa-window-size
 else
-  git -C "$MLXC_SRC" apply -p1 "$ROOT/patches/mlxc-gather-qmm-global-scale.patch"
+  echo "   mlx fast.h has no window_size — skipping the sdpa shim"
+  SDPA_PATCH=
 fi
-if grep -q 'no baseline _Float16' "$MLXC_SRC/mlx/c/half.h"; then
-  echo "   f16 alias: already applied"
-else
-  git -C "$MLXC_SRC" apply -p1 "$ROOT/patches/mlxc-x86-f16-data-alias.patch"
-fi
+# mlxc-format-include: v0.8.0's io.h calls std::format without including <format>
+# (Apple clang pulls it in transitively; gcc/MSVC fail). Drops when ml-explore/mlx-c#146 lands in a bump.
+for patch in $SDPA_PATCH mlxc-format-include mlxc-x86-f16-data-alias; do
+  git -C "$MLXC_SRC" checkout -- $(git -C "$MLXC_SRC" apply --numstat -p1 "$ROOT/patches/$patch.patch" | cut -f3)
+  git -C "$MLXC_SRC" apply -p1 "$ROOT/patches/$patch.patch"
+done
 
 echo "== configure mlx-c: $MLXC_SRC"
 # $ORIGIN so libmlxc.so finds the staged libmlx.so sitting next to it; a

@@ -26,6 +26,7 @@ const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
+const streamed = @import("../../sdk/weights/streamed.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -158,6 +159,8 @@ pub const Model = struct {
     cfg: model.ModelConfig,
     weights: model.Weights,
     trunk: Trunk,
+    /// The routed experts streamed from the pack as downloaded (the `stream_experts` setting).
+    experts: ?streamed.Streamed = null,
     /// The cache a settle-only context names (it reads no cache).
     scratch: KVCache,
     caps: abi.Caps,
@@ -231,14 +234,35 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .remote => {},
     };
     model.resolveWeightPrefix(&m.cfg, &m.weights);
+    if (m.cfg.num_experts > 0) m.experts = try streamed.Streamed.forLoad(gpa, ctx, m.cfg.num_experts, mlx.gpuStream());
+    errdefer if (m.experts) |*x| x.close();
+    // A Thunderbolt part's layers and experts are another Mac's to stream.
+    if (m.experts != null and (m.cfg.dist_span != null or m.cfg.dist_shard != null)) return error.StreamedExpertsUnsupported;
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
+        .stream_experts = m.experts != null,
     });
+    errdefer m.trunk.deinit();
+    if (m.experts) |*x| try streamLayers(m, x);
     m.trunk.prepare();
     return m;
+}
+
+/// Each MoE layer's experts bound to the pack's routed layer under its `mlp` prefix.
+fn streamLayers(m: *Model, x: *streamed.Streamed) !void {
+    const layers = try gpa.alloc(u32, m.trunk.moe_layers.len);
+    defer gpa.free(layers);
+    for (m.trunk.moe_layers, layers, 0..) |lw, *o, i| {
+        o.* = 0;
+        if (lw.mlp != .moe) continue;
+        var nb: [192]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&nb, "{s}.layers.{d}.mlp", .{ m.cfg.weight_prefix, i });
+        o.* = x.layerOf(prefix) orelse return error.StreamedLayerMissing;
+    }
+    try m.trunk.streamExperts(x.routedSource(), layers);
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -249,6 +273,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     for (m.own.items) |*o| o.deinit(&m.trunk);
     m.own.deinit(gpa);
     m.trunk.deinit();
+    if (m.experts) |*x| x.close();
     m.scratch.deinit();
     m.weights.deinit();
     m.cfg.deinit(gpa);

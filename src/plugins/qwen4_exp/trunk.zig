@@ -47,6 +47,8 @@ pub const Trunk = struct {
     qwen4_mixer: HcWeights,
     /// The n-gram hash and the mmapped table (plus its GPU arm).
     qwen4: ?*qwen4_mod.Qwen4State = null,
+    /// Per layer, its routed experts streamed through the SDK MoE block (`trunk/streamed.zig`); empty: all in memory.
+    streamed_moe: []?@import("../../sdk/bases/blocks/moe.zig").Moe.Weights = &.{},
     /// The in-checkpoint MTP layer; null without one (or on a pipeline rank).
     qwen4_mtp: ?mtp.Qwen4Mtp = null,
     /// Whose per-request state the head holds (`qwen4MtpActivate`).
@@ -284,6 +286,10 @@ pub const Trunk = struct {
     pub const moeVerifyRowsSolo = @import("trunk/moe.zig").moeVerifyRowsSolo;
     pub const moeVerifyRows = @import("trunk/moe.zig").moeVerifyRows;
     pub const moeMLP = @import("trunk/moe.zig").moeMLP;
+    pub const blockWeights = @import("trunk/streamed.zig").blockWeights;
+    pub const streamExperts = @import("trunk/streamed.zig").streamExperts;
+    pub const streamedLayer = @import("trunk/streamed.zig").streamedLayer;
+    pub const moeBlock = @import("trunk/streamed.zig").moeBlock;
     pub const moeTensorParallel = @import("trunk/moe.zig").moeTensorParallel;
     pub const moeExpertsRouted = @import("trunk/moe.zig").moeExpertsRouted;
     pub const moeMLP2WithRouter = @import("trunk/moe.zig").moeMLP2WithRouter;
@@ -409,6 +415,7 @@ pub const Trunk = struct {
         }
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);
+        if (self.streamed_moe.len > 0) self.allocator.free(self.streamed_moe);
         if (self.qwen4_mtp) |*m| {
             m.deinit(self.allocator);
             self.qwen4_mtp = null;

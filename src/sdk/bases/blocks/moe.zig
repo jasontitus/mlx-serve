@@ -899,7 +899,8 @@ const SlotCall = struct { sl: *const Slots, n: usize };
 
 /// The routes `inds` as host expert ids (owned by `g.a`).
 fn hostIds(g: *Graph, inds: Array) ![]u16 {
-    const host = try g.astype(inds, .uint32);
+    // The routing chain's top-k is a strided slice: its buffer is not the routes' order.
+    const host = try g.contiguous(try g.astype(inds, .uint32));
     try mlx.check(mlx.mlx_array_eval(host));
     const n = mlx.mlx_array_size(host);
     if (n > routed.max_call_ids) return error.StreamedCallTooWide;
@@ -1256,6 +1257,16 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
 
 var route_pack_logged = false;
 var prefill_reduce_logged = false;
+
+test "moe: hostIds reads routes a strided view holds in their logical order" {
+    var g = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const all = try g.fromSlice(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, &.{ 2, 4 });
+    // the routing chain's top-k: a slice of each row's sorted experts
+    const ids = try hostIds(&g, try g.sliceAxis(all, 1, 0, 2));
+    defer g.a.free(ids);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 4, 5 }, ids);
+}
 
 test "moe: swigluClampOut is min(silu(g), L) * clamp(u, -L, L) at Ling-3.1's L = 10, a NaN passing through" {
     const s = mlx.mlx_default_cpu_stream_new();

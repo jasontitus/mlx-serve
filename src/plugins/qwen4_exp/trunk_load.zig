@@ -33,6 +33,7 @@ const firstNonTernaryBias = @import("../../sdk/quant/ternary.zig").firstNonTerna
 const plugin_abi = @import("../../abi/plugin.zig");
 const outside_mod = @import("outside.zig");
 const headPrefix = @import("mtp.zig").headPrefix;
+const dropRoutedBanks = @import("trunk/streamed.zig").dropRoutedBanks;
 
 /// A config field or bound weight the trunk's forward never reads (its arms are another family's), named; null when
 /// none. The plugin's config and the layer binder produce none of these for a qwen4_exp pack, so a hit is a layout
@@ -69,6 +70,8 @@ pub const Options = struct {
     trunk_quant: bool = false,
     /// The pack names `expert_quant` (`Config.expert_quant`): only the outside plugin claiming it reads its experts.
     expert_quant: bool = false,
+    /// The routed experts stream from the pack (`stream_experts`): the load never reads their banks.
+    stream_experts: bool = false,
 };
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -235,7 +238,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
             if (lw.hc_attn) |*hw| weights_util.appendStructArrays(layer_vec, hw);
             if (lw.hc_mlp) |*hw| weights_util.appendStructArrays(layer_vec, hw);
             if (lw.ple) |*pw| weights_util.appendStructArrays(layer_vec, pw);
-            weights_util.appendHybridMlpWeights(layer_vec, &lw.mlp);
+            var mlp = lw.mlp;
+            if (opts.stream_experts and mlp == .moe) dropRoutedBanks(&mlp.moe);
+            weights_util.appendHybridMlpWeights(layer_vec, &mlp);
             switch (lw.attn) {
                 .full => |fa| weights_util.appendFullAttnWeights(layer_vec, &fa),
                 .linear => |la| weights_util.appendLinearAttnWeights(layer_vec, &la),
@@ -511,4 +516,43 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
         bound += 1;
     };
     try testing.expect(bound > 0);
+}
+
+test "qwen4_exp trunk: a load that streams its experts leaves the routed banks unread; one that keeps them reads them" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (try @import("fixture.zig").files(aa, 3, .q4)) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    for ([_]bool{ true, false }) |stream| {
+        var c = try model.parseConfigLegacy(io, testing.allocator, path);
+        defer c.deinit(testing.allocator);
+        var w = try model.loadModelWeights(io, testing.allocator, path, &c, false);
+        defer w.deinit();
+        model.resolveWeightPrefix(&c, &w);
+        // The routed banks as unevaluated zeros: any eval that reaches them makes them available.
+        var zeroed: std.ArrayList(mlx.mlx_array) = .empty;
+        var it = w.map.iterator();
+        while (it.next()) |e| if (@import("../../sdk/weights/streamed.zig").expertTensor(e.key_ptr.*)) {
+            const old = e.value_ptr.*;
+            var z = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&z, mlx.getShape(old).ptr, mlx.getShape(old).len, mlx.mlx_array_dtype(old), mlx.gpuStream()));
+            _ = mlx.mlx_array_free(old);
+            e.value_ptr.* = z;
+            try zeroed.append(aa, z);
+        };
+        try testing.expect(zeroed.items.len > 0);
+        var t = try load(io, testing.allocator, &c, &w, .{ .stream_experts = stream });
+        defer t.deinit();
+        for (zeroed.items) |z| {
+            var read = false;
+            _ = mlx._mlx_array_is_available(&read, z);
+            try testing.expectEqual(!stream, read);
+        }
+    }
 }

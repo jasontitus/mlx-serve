@@ -824,6 +824,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .dflash_policy = true,
         .long_ctx = true,
         .moe = c.num_experts > 0,
+        // An outside quant plugin's layout has no SDK MoE arm to stream through.
+        .experts_stream = c.num_experts > 0 and !c.expert_quant and !c.trunk_quant,
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,
@@ -1068,6 +1070,21 @@ test "qwen4_exp config: a bad bound is refused by name, another family's key is 
     const audio = "{\"model_type\":\"qwen4_exp\",\"audio_config\":{}}";
     try testing.expectEqual(abi.Verdict.Code.unsupported, parse(&dir, .of(audio), .{}, null, true, &p).code);
     try testing.expectEqual(abi.Verdict.Code.unsupported, parse(&dir, .of(tiny_text), .{}, &.{ .first = 0, .count = 2 }, true, &p).code);
+}
+
+test "qwen4_exp config: an MLX MoE pack can stream its experts; a dense pack and an outside quant's cannot" {
+    const moe = try parseOk(tiny_text);
+    defer gpa.destroy(moe);
+    try testing.expect(facts(moe).caps.experts_stream);
+    const dense = try parseOk(tiny_dense);
+    defer if (dense.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(dense);
+    try testing.expect(!facts(dense).caps.experts_stream);
+    inline for (.{ "{\"expert_quant\":{\"format\":\"exl3\"},", "{\"trunk_quant\":{\"format\":\"exl3\"}," }) |outside| {
+        const c = try parseOk(outside ++ tiny_text[1..]);
+        defer gpa.destroy(c);
+        try testing.expect(!facts(c).caps.experts_stream);
+    }
 }
 
 test "qwen4_exp config: a K pack's trunk_quant and trellis n-gram table parse; an MLX pack's table parses as before; a path is refused by name" {

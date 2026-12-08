@@ -44,6 +44,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - An mlx-vlm pack is unmarked and zero-centered (`1 + w` at runtime): with no external n-gram table (embedded shards, or
   dense Qwen4 with none) the norm convention is read off the indexer norms (`infersQwen4Norms`), never assumed folded.
 - Module state READ-ONLY: text slots batch-decode; only the MTP slot is exclusive (`slotExclusiveDecode`).
+- Streamed experts (`stream_experts`) run their layers on the SDK MoE block over the trunk's router and gated shared
+  expert (`trunk/streamed.zig`); the load never evals the routed banks; TP, Thunderbolt parts and outside quant refuse
+  by name, the grouped verify declines. The MTP head's experts stay resident.
 - The spec "hidden" IS the pre-mixer stream (`[B,L,hc*hidden]`); head row r = (stream r, token r+1) at r+1.
 - Per-request state outside conv/ssm rides `SSMCacheEntry.aux_state` + `ple_prev`; every reset/free via
   `ssmFreeQsaState`; restore-parity bar = the chunking class (~0.3 nats top-5).

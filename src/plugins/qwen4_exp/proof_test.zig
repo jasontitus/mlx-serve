@@ -20,6 +20,7 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
+const routed = @import("../../sdk/weights/routed.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -768,4 +769,176 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expect(a_keep.ctx != null);
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
+}
+
+/// `got` within conformance's bar for streamed experts of `want`: 1e-3 of the largest logit.
+fn expectNear(got: Array, want: Array) !void {
+    const s = mlx.gpuStream();
+    var g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g);
+    try mlx.check(mlx.mlx_astype(&g, got, .float32, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_astype(&w, want, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(g));
+    try mlx.check(mlx.mlx_array_eval(w));
+    try testing.expectEqualSlices(c_int, mlx.getShape(w), mlx.getShape(g));
+    const n = mlx.mlx_array_size(w);
+    var top: f32 = 0;
+    var diff: f32 = 0;
+    for (mlx.mlx_array_data_float32(w).?[0..n], mlx.mlx_array_data_float32(g).?[0..n]) |a, b| {
+        try testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+        top = @max(top, @abs(a));
+        diff = @max(diff, @abs(a - b));
+    }
+    if (!(diff <= 1e-3 * @max(1, top))) {
+        std.debug.print("logits differ by {d} (largest {d})\n", .{ diff, top });
+        return error.TestExpectedApproxEq;
+    }
+}
+
+/// A streamed source over a trunk's in-memory banks: each fetch gathers the call's experts into fresh slot banks (the
+/// first distinct expert alone in bank 0, the rest in bank 1, so a call spans two banks), names each routed pair's bank
+/// and row as the stream does, and counts the fetches per model layer.
+const MemSource = struct {
+    /// Per model layer: gate, up, down, each weight, scales, biases (the trunk's).
+    banks: [][3][3]Array,
+    fetches: []u32,
+    held: std.ArrayList(Array) = .empty,
+    kind: std.ArrayList(u8) = .empty,
+    row: std.ArrayList(u32) = .empty,
+
+    fn init(xfm: *const Trunk) !MemSource {
+        const a = testing.allocator;
+        const banks = try a.alloc([3][3]Array, xfm.moe_layers.len);
+        errdefer a.free(banks);
+        for (xfm.moe_layers, banks) |lw, *b| {
+            const mw = lw.mlp.moe;
+            b.* = .{
+                .{ mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b },
+                .{ mw.switch_up_w, mw.switch_up_s, mw.switch_up_b },
+                .{ mw.switch_down_w, mw.switch_down_s, mw.switch_down_b },
+            };
+        }
+        const fetches = try a.alloc(u32, xfm.moe_layers.len);
+        @memset(fetches, 0);
+        return .{ .banks = banks, .fetches = fetches };
+    }
+
+    fn deinit(m: *MemSource) void {
+        const a = testing.allocator;
+        m.release();
+        m.held.deinit(a);
+        m.kind.deinit(a);
+        m.row.deinit(a);
+        a.free(m.banks);
+        a.free(m.fetches);
+    }
+
+    fn release(m: *MemSource) void {
+        for (m.held.items) |x| _ = mlx.mlx_array_free(x);
+        m.held.clearRetainingCapacity();
+    }
+
+    fn source(m: *MemSource) routed.Routed {
+        return .{ .ctx = m, .math = .{ .trunk = &fetchRet }, .settle_fn = &settle };
+    }
+
+    fn fetchRet(ctx: *anyopaque, layer: u32, ids: []const u16, _: []const f32) routed.Ret(routed.Fetched) {
+        return .of(fetch(@ptrCast(@alignCast(ctx)), layer, ids));
+    }
+
+    fn settle(_: *anyopaque) routed.Ret(void) {
+        return .{};
+    }
+
+    /// As the streamer lays them out: every expert in the base bank, odd experts served from the transient one.
+    fn fetch(m: *MemSource, layer: u32, ids: []const u16) !routed.Fetched {
+        const a = testing.allocator;
+        m.release();
+        m.fetches[layer] += 1;
+        try m.kind.resize(a, ids.len);
+        try m.row.resize(a, ids.len);
+        for (ids, m.kind.items, m.row.items) |e, *k, *r| {
+            k.* = if (e % 2 == 0) 0 else 2;
+            r.* = if (e % 2 == 0) e ^ 1 else @as(u32, transient_at) + e;
+        }
+        var out: routed.Fetched = .{ .kind = m.kind.items, .row = m.row.items, .banks = @splat(null) };
+        const n: u32 = @intCast(mlx.getShape(m.banks[layer][0][0])[0]);
+        var base: [64]u32 = undefined;
+        for (base[0..n], 0..) |*b, i| b.* = @as(u32, @intCast(i)) ^ 1;
+        var transient: [routed.max_call_experts]u32 = undefined;
+        for (&transient, 0..) |*t, i| t.* = @intCast(i % n);
+        out.banks[0] = try m.slotBank(layer, base[0..n]);
+        out.banks[2] = try m.slotBank(layer, &transient);
+        return out;
+    }
+
+    const transient_at = routed.max_call_experts - 4;
+
+    fn slotBank(m: *MemSource, layer: u32, experts: []const u32) !routed.Banks {
+        const idx = mlx.mlx_array_new_data(experts.ptr, &[_]c_int{@intCast(experts.len)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(idx);
+        var p: [3]routed.Proj = undefined;
+        for (&p, m.banks[layer]) |*o, b| {
+            var parts: [3]Array = @splat(.{ .ctx = null });
+            for (&parts, b) |*dst, src| if (src.ctx != null) {
+                dst.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(dst, src, idx, 0, mlx.gpuStream()));
+                try mlx.check(mlx.mlx_array_eval(dst.*));
+                try m.held.append(testing.allocator, dst.*);
+            };
+            o.* = .{ .w = parts[0], .scales = parts[1], .biases = parts[2] };
+        }
+        return .{ .gate = p[0], .up = p[1], .down = p[2] };
+    }
+};
+
+test "qwen4_exp streamed: the SDK MoE block over a layer's own weights is the trunk's MoE, at decode, verify and prefill widths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 11, .q4));
+    defer t.close();
+    var prng = std.Random.DefaultPrng.init(0x57AE);
+    for (t.xfm.moe_layers) |*lw| {
+        const mw = &lw.mlp.moe;
+        const w = try t.xfm.blockWeights(mw);
+        for ([_]c_int{ 1, 3, 9 }) |rows| {
+            const x = try randRows(prng.random(), rows);
+            defer _ = mlx.mlx_array_free(x);
+            const want = try t.xfm.moeMLP(x, mw);
+            defer _ = mlx.mlx_array_free(want);
+            const got = try t.xfm.moeBlock(&w, x);
+            defer _ = mlx.mlx_array_free(got);
+            try expectNear(got, want);
+        }
+    }
+}
+
+test "qwen4_exp streamed: experts served through a streamed source give the in-memory logits, every MoE layer fetched" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 5, .q4));
+    defer t.close();
+    // The source reads the legacy trunk's banks: the plugin's own load of the same pack is the one streamed.
+    var src = try MemSource.init(&t.xfm);
+    defer src.deinit();
+    const inner = t.inner();
+    const layers = try testing.allocator.alloc(u32, inner.moe_layers.len);
+    defer testing.allocator.free(layers);
+    for (layers, 0..) |*l, i| l.* = @intCast(i);
+    try inner.streamExperts(src.source(), layers);
+    var lc = try Caches.init(t.cfg.num_hidden_layers);
+    defer lc.deinit(&t.xfm);
+    for (steps, 0..) |st, k| {
+        errdefer std.debug.print("qwen4_exp streamed: step {d} ({s})\n", .{ k, @tagName(st.mode) });
+        const pos = lc.pos;
+        const want = try t.legacy(&lc, st.mode, st.ids, null, null);
+        defer _ = mlx.mlx_array_free(want);
+        var out: abi.ForwardOut = .{};
+        const got = try t.plugin(null, pos, st.mode, st.ids, &out, false);
+        defer _ = mlx.mlx_array_free(got);
+        try expectNear(got, want);
+    }
+    for (inner.moe_layers, src.fetches) |lw, n| if (lw.mlp == .moe) try testing.expect(n > 0);
 }

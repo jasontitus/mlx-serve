@@ -3135,6 +3135,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             config.indexer_head_dim = d.head_dim;
             config.indexer_budget = d.budget;
             config.indexer_compress_ratio = d.ratio;
+            if (config.full_attention_interval == 0) config.full_attention_interval = d.interval;
+            config.split_ngram_parts = d.ngram_parts;
         }
         if (try qwen4ConfigU32(cfg_obj, "ple_embed_dim")) |v| config.ple_embed_dim = v;
         if (try qwen4ConfigU32(cfg_obj, "ple_conv_kernel_size")) |v| config.ple_conv_kernel = v;

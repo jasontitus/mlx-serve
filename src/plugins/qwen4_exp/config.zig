@@ -302,12 +302,13 @@ fn q4U32(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
 
 // ── the family's shape keys, read here for both this parse and the engine's legacy one ──
 
-/// A QSA indexer transformers fills in when the config omits it: Qwen4 and Qwen4-MoE carry one, qwen4_exp none.
-pub const QsaDefaults = struct { n_heads: u32, head_dim: u32 = 256, budget: u32 = 2048, ratio: u32 = 4 };
+/// What transformers fills in when Qwen4 or Qwen4-MoE omits it (qwen4_exp has none): the QSA indexer, an attention
+/// layer every `interval` when neither the interval nor `layer_types` is given, and MoE's n-gram table split.
+pub const QsaDefaults = struct { n_heads: u32, head_dim: u32 = 256, budget: u32 = 2048, ratio: u32 = 4, interval: u32 = 4, ngram_parts: u32 = 128 };
 
 pub fn qsaDefaults(model_type: []const u8) ?QsaDefaults {
     if (std.mem.eql(u8, model_type, "qwen4") or std.mem.eql(u8, model_type, "qwen4_text")) return .{ .n_heads = 16 };
-    if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return .{ .n_heads = 4 };
+    if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return .{ .n_heads = 4, .ngram_parts = 512 };
     return null;
 }
 
@@ -467,6 +468,8 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
         c.indexer_head_dim = d.head_dim;
         c.indexer_budget = d.budget;
         c.indexer_compress_ratio = d.ratio;
+        if (c.full_attention_interval == 0) c.full_attention_interval = d.interval;
+        c.split_ngram_parts = d.ngram_parts;
         c.thinks_by_default = true;
     };
     if (try q4U32(cfg, "ple_embed_dim")) |v| c.ple_embed_dim = v;
@@ -1009,6 +1012,32 @@ test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot
     defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(ok);
     try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
+}
+
+/// A Qwen4 text config (after `"text_config":{`) with neither `layer_types` nor `full_attention_interval`.
+pub const layoutless_text =
+    \\"vocab_size":128,"hidden_size":64,"num_hidden_layers":8,"num_attention_heads":4,"num_key_value_heads":2,
+    \\ "head_dim":32,"intermediate_size":96,"linear_num_key_heads":2,"linear_num_value_heads":4,
+    \\ "linear_key_head_dim":16,"linear_value_head_dim":16,"eos_token_id":1,"max_position_embeddings":4096}}
+;
+
+test "qwen4_exp config: Qwen4 and Qwen4-MoE that omit their layout take transformers' period of 4 and MoE's 512 n-gram parts" {
+    const dense = try parseOk("{\"model_type\":\"qwen4\",\"text_config\":{" ++ layoutless_text);
+    defer if (dense.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(dense);
+    try testing.expectEqual(@as(u32, 4), dense.full_attention_interval);
+    try testing.expect(!dense.isFullLayer(2) and dense.isFullLayer(3) and dense.attnLayers() == 2);
+    try testing.expectEqual(@as(u32, 128), dense.split_ngram_parts);
+    const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{" ++ layoutless_text);
+    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(moe);
+    try testing.expectEqual(@as(u32, 4), moe.full_attention_interval);
+    try testing.expectEqual(@as(u32, 512), moe.split_ngram_parts);
+    const spelled = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"full_attention_interval\":2,\"split_ngram_parts\":64," ++ layoutless_text);
+    defer if (spelled.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(spelled);
+    try testing.expectEqual(@as(u32, 2), spelled.full_attention_interval);
+    try testing.expectEqual(@as(u32, 64), spelled.split_ngram_parts);
 }
 
 test "qwen4_exp config: the flat text pack parses with the family defaults and its facts" {

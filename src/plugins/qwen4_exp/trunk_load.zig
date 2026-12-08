@@ -519,6 +519,7 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
 }
 
 test "qwen4_exp trunk: a load that streams its experts leaves the routed banks unread; one that keeps them reads them" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

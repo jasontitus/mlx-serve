@@ -31,6 +31,7 @@ const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRol
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmLiveAux = @import("../../engines/mlx/ssm/group.zig").ssmLiveAux;
 const Trunk = @import("trunk.zig").Trunk;
+const head_tail_rows = @import("../../sdk/bases/run.zig").head_tail_rows;
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const verifyLmHeadProjection = @import("../../sdk/blocks/linear/verify_projection.zig").verifyLmHeadProjection;
 const moeRouterFusedEnabled = @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
@@ -708,10 +709,15 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
     };
     if (ctx.skip_lm_head) return final;
-    errdefer _ = mlx.mlx_array_free(final);
-    const logits = try self.lmHeadProject(final);
-    _ = mlx.mlx_array_free(final);
-    return logits;
+    defer _ = mlx.mlx_array_free(final);
+    // A last-row prompt projects its last `head_tail_rows` rows: still a prompt-sized matmul, its last row's bits kept.
+    if (ctx.last_row_logits and batch == 1 and seq_len > head_tail_rows) {
+        var rows = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rows);
+        try mlx.check(mlx.mlx_slice(&rows, final, &[_]c_int{ 0, seq_len - head_tail_rows, 0 }, 3, &[_]c_int{ 1, seq_len, mlx.getShape(final)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+        return self.lmHeadProject(rows);
+    }
+    return self.lmHeadProject(final);
 }
 
 /// Forward-pass diagnostics for qwen4_exp. QWEN4_PROFILE_FWD=1 (S 2..16) or

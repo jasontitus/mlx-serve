@@ -826,6 +826,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .moe = c.num_experts > 0,
         // An outside quant plugin's layout has no SDK MoE arm to stream through.
         .experts_stream = c.num_experts > 0 and !c.expert_quant and !c.trunk_quant,
+        .prompt_last_row = true,
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,
@@ -1024,6 +1025,7 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
     try testing.expect(!c.qwen_vision and !c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
     const p = facts(c);
     try testing.expect(p.caps.batches_decode and p.caps.long_ctx and p.caps.moe and !p.caps.images and !p.caps.batch_per_slot_attn);
+    try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 1), p.shell.eos_count);
     try testing.expectEqual(@as(f32, 1.0), p.spec.policy.draft_temperature);
 }

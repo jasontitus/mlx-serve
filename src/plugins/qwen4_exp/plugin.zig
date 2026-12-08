@@ -385,6 +385,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .spec_verify = f.mode == .verify,
         .kv_attn_fused = sc.packed_reads,
         .skip_lm_head = f.logits == .none,
+        .last_row_logits = f.mode == .prefill and f.logits == .last_row,
         .ple_defer = f.defer_host,
         .ple_pending = r.pending,
     };

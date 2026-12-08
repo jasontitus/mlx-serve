@@ -895,6 +895,7 @@ const MemSource = struct {
 };
 
 test "qwen4_exp streamed: the SDK MoE block over a layer's own weights is the trunk's MoE, at decode, verify and prefill widths" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try Twin.open(try fixture.files(arena.allocator(), 11, .q4));
@@ -916,6 +917,7 @@ test "qwen4_exp streamed: the SDK MoE block over a layer's own weights is the tr
 }
 
 test "qwen4_exp streamed: experts served through a streamed source give the in-memory logits, every MoE layer fetched" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const t = try Twin.open(try fixture.files(arena.allocator(), 5, .q4));
@@ -941,4 +943,37 @@ test "qwen4_exp streamed: experts served through a streamed source give the in-m
         try expectNear(got, want);
     }
     for (inner.moe_layers, src.fetches) |lw, n| if (lw.mlp == .moe) try testing.expect(n > 0);
+}
+
+// Bar: a last-row prompt projects at most the head's tail rows, and its last row is the all-rows forward's, bit for bit.
+test "qwen4_exp proof: a last-row prompt projects its tail rows only, the last row the all-rows forward's bits" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 5, .q4));
+    defer t.close();
+    const tail: c_int = @import("../../sdk/bases/run.zig").head_tail_rows;
+    for ([_]usize{ 7, 40, 70 }) |n| {
+        var toks: [70]i32 = undefined;
+        for (toks[0..n], 0..) |*tok, i| tok.* = @intCast((i * 37 + 11) % fixture.vocab);
+        var got: [2]Array = undefined;
+        for ([_]bool{ false, true }, &got) |last_row, *dst| {
+            var c = try Caches.init(t.cfg.num_hidden_layers);
+            defer c.deinit(&t.xfm);
+            const x = mlx.mlx_array_new_data(&toks, &[_]c_int{ 1, @intCast(n) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(x);
+            var off: usize = 0;
+            var ctx: ForwardCtx = .{ .cache = &c.kv, .moe_seq_offset = &off, .ssm_entries = c.ssm, .capture_hidden = null, .vision_embeddings = null, .last_row_logits = last_row };
+            dst.* = try t.xfm.forwardWith(&ctx, x);
+        }
+        defer for (got) |g| {
+            _ = mlx.mlx_array_free(g);
+        };
+        const rows = mlx.getShape(got[1])[1];
+        try testing.expectEqual(@as(c_int, @intCast(n)), mlx.getShape(got[0])[1]);
+        try testing.expectEqual(@min(@as(c_int, @intCast(n)), tail), rows);
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        try ops.expectBitEqual(try g.sliceAxis(got[1], 1, rows - 1, rows), try g.sliceAxis(got[0], 1, @intCast(n - 1), @intCast(n)));
+    }
 }

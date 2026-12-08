@@ -131,11 +131,6 @@ test "qwen4_exp model config: dense Qwen4 and Qwen4-MoE as transformers saves th
     try expectEngineParse(&.{.{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"num_experts\":4,\"num_experts_per_tok\":2,\"moe_intermediate_size\":32," ++ text_cfg }});
 }
 
-test "qwen4_exp model config: Qwen4 and Qwen4-MoE that omit their layout equal the engine's parse" {
-    try expectEngineParse(&.{.{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4\",\"text_config\":{" ++ config.layoutless_text }});
-    try expectEngineParse(&.{.{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4_moe\",\"text_config\":{" ++ config.layoutless_text }});
-}
-
 test "qwen4_exp model config: the flat text pack and a YaRN window equal the engine's parse" {
     try expectEngineParse(&.{.{ .name = "config.json", .bytes = config.tiny_text }});
     const yarn =

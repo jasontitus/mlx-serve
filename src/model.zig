@@ -2144,6 +2144,24 @@ fn qwen4ConfigU32(cfg_obj: std.json.ObjectMap, key: []const u8) !?u32 {
     return @intCast(v);
 }
 
+/// Qwen4MoeConfig's layout: an attention layer every N layers, read from
+/// `layer_types` when given (the reference derives nothing else), else N = 4.
+fn qwen4MoeAttentionInterval(cfg_obj: std.json.ObjectMap, n_layers: u32) !u32 {
+    const lt = jsonField(cfg_obj, "layer_types") orelse return 4;
+    if (lt != .array or lt.array.items.len != n_layers) return error.InvalidQwen4LayerTypes;
+    var period: usize = 0;
+    for (lt.array.items, 1..) |item, n| {
+        if (item != .string) return error.InvalidQwen4LayerTypes;
+        const attn = !std.mem.eql(u8, item.string, "linear_attention");
+        if (attn and !std.mem.eql(u8, item.string, "full_attention") and
+            !std.mem.eql(u8, item.string, "indexed_attention")) return error.InvalidQwen4LayerTypes;
+        if (attn and period == 0) period = n;
+        if (period != 0 and attn != (n % period == 0)) return error.InvalidQwen4LayerTypes;
+    }
+    if (period == 0) return error.InvalidQwen4LayerTypes;
+    return @intCast(period);
+}
+
 pub var gdn_state_f32_override: ?bool = null; // test seam
 var gdn_state_f32_env: ?bool = null;
 
@@ -3263,6 +3281,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             config.indexer_head_dim = 256;
             config.indexer_budget = 2048;
             config.indexer_compress_ratio = 4;
+            if (jsonField(cfg_obj, "split_ngram_parts") == null) config.split_ngram_parts = 512;
+            if (config.full_attention_interval == 0) {
+                config.full_attention_interval = try qwen4MoeAttentionInterval(cfg_obj, config.num_hidden_layers);
+            }
         }
         // The indexer forward reads ONE shared key head.
         if (try qwen4ConfigU32(cfg_obj, "indexer_kv_heads")) |v| if (v != 1) return error.InvalidQwen4Indexer;
@@ -10250,6 +10272,38 @@ test "parseConfigFromJson: qwen4_moe without indexer keys takes the reference's 
     try testing.expectEqual(@as(u32, 256), c.indexer_head_dim);
     try testing.expectEqual(@as(u32, 2048), c.indexer_budget);
     try testing.expectEqual(@as(u32, 4), c.indexer_compress_ratio);
+}
+
+test "parseConfigFromJson: qwen4_moe without layout keys takes the reference's interval and n-gram split" {
+    const json =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":8,
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"ple_layer_ids":[2],
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"eos_token_id":248044,"vocab_size":248320}
+    ;
+    const c = try parseConfigFromJson(testing.allocator, json);
+    try testing.expectEqual(@as(u32, 4), c.full_attention_interval);
+    try testing.expectEqual(@as(u32, 512), c.split_ngram_parts);
+}
+
+test "parseConfigFromJson: qwen4_moe reads its attention interval from layer_types alone" {
+    const json =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":6,
+        \\ "layer_types":["linear_attention","linear_attention","indexed_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"ple_layer_ids":[2],
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"eos_token_id":248044,"vocab_size":248320}
+    ;
+    const c = try parseConfigFromJson(testing.allocator, json);
+    try testing.expectEqual(@as(u32, 3), c.full_attention_interval);
+}
+
+test "parseConfigFromJson: qwen4_moe refuses layer_types with no fixed attention period" {
+    const json =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","full_attention","linear_attention","linear_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"ple_layer_ids":[1],
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"eos_token_id":248044,"vocab_size":248320}
+    ;
+    try testing.expectError(error.InvalidQwen4LayerTypes, parseConfigFromJson(testing.allocator, json));
 }
 
 test "parseConfigFromJson: qwen4 refuses an indexer with more than one kv head" {

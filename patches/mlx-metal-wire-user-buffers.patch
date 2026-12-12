@@ -6,8 +6,11 @@ whole life"); its python doc line goes back.
 
 MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS defaults to 1000 on macOS (0 elsewhere; a user's 0 still opts out), so no
 start-up call that builds MLX's device before the variable is set can leave the refresh off: macOS drops a residency
-set's standing request about 2 s after the GPU idles. resize re-walks on an equal limit while some tracked bytes are
-unwired, so every apply wires what fits since the last one.
+set's standing request about 2 s after the GPU idles. The refresh re-requests ONLY once the GPU has been idle for a
+whole interval (a command buffer in flight, or a completion inside the interval, skips it), because a refresh under
+in-flight steps stalls them: every second during decode cost 10% of decode and 25% of prefill on an M2 Max.
+resize re-walks on an equal limit while some tracked bytes are unwired, so every apply wires what fits since the
+last one.
 
 mlx_metal_residency_stats(out, n) reads the sets' tracked bytes, wired bytes, wired limit and the refresh interval the
 sets read (ms) under one lock (the first n of the four; 0 without residency sets): mlx-serve's wired apply logs wired
@@ -56,11 +59,40 @@ index 80a3f72ba..fd7420328 100644
    lk.unlock();
    auto pool = metal::new_scoped_memory_pool();
    buf->release();
+diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
+index 100b74ae4..cd87b96da 100644
+--- a/mlx/backend/metal/device.cpp
++++ b/mlx/backend/metal/device.cpp
+@@ -1,5 +1,6 @@
+ // Copyright © 2023-2024 Apple Inc.
+ 
++#include <chrono>
+ #include <cstdlib>
+ #include <sstream>
+ 
+@@ -612,7 +613,17 @@ void CommandEncoder::commit(std::function<void()> completion) {
+             event.cast<EventImpl>().signal(value);
+           }
+         }
++        // mlx-serve: the GPU has finished this buffer; the residency refresh
++        // reads both to refresh only once every step has completed.
++        gpu_last_completion_ns.store(
++            static_cast<uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    std::chrono::steady_clock::now().time_since_epoch())
++                    .count()),
++            std::memory_order_release);
++        gpu_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+       });
++  gpu_in_flight.fetch_add(1, std::memory_order_acq_rel);
+   buffer_->commit();
+   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+   buffer_ops_ = 0;
 diff --git a/mlx/backend/metal/resident.cpp b/mlx/backend/metal/resident.cpp
-index 01a1b6fb4..24ea9e022 100644
+index 01a1b6fb4..f6a98b022 100644
 --- a/mlx/backend/metal/resident.cpp
 +++ b/mlx/backend/metal/resident.cpp
-@@ -8,6 +8,8 @@
+@@ -8,12 +8,17 @@
  #include <stdexcept>
  #include <string>
  
@@ -69,7 +101,16 @@ index 01a1b6fb4..24ea9e022 100644
  #include "mlx/backend/metal/device.h"
  #include "mlx/backend/metal/resident.h"
  #include "mlx/config.h"
-@@ -48,9 +50,17 @@ ResidencySets::ResidencySets(MTL::Device* d) {
+ 
+ namespace mlx::core::metal {
+ 
++std::atomic<uint64_t> gpu_in_flight{0};
++std::atomic<uint64_t> gpu_last_completion_ns{0};
++
+ ResidencySets::ResidencySets(MTL::Device* d) {
+   if (!d->supportsFamily(MTL::GPUFamilyMetal3)) {
+     return; // enabled_ stays false, so everything below is a no-op
+@@ -48,15 +53,37 @@ ResidencySets::ResidencySets(MTL::Device* d) {
        }
        throw std::runtime_error(msg.str());
      }
@@ -90,7 +131,27 @@ index 01a1b6fb4..24ea9e022 100644
        refresh_thread_ = std::thread([this, interval] {
          std::unique_lock<std::mutex> lock(mtx_);
          while (!refresh_cv_.wait_for(
-@@ -180,6 +190,7 @@ void ResidencySets::insert(MTL::Allocation* buf) {
+             lock, std::chrono::milliseconds(interval), [this] {
+               return stop_refresh_;
+             })) {
++          // mlx-serve: only while the GPU is idle. A refresh under in-flight
++          // steps re-requests residency on every one and stalls them (measured
++          // on an M2 Max: -10% decode, -25% prefill when it ran every second).
++          const uint64_t interval_ns =
++              static_cast<uint64_t>(interval) * 1000000;
++          const uint64_t now_ns = static_cast<uint64_t>(
++              std::chrono::duration_cast<std::chrono::nanoseconds>(
++                  std::chrono::steady_clock::now().time_since_epoch())
++                  .count());
++          if (gpu_in_flight.load(std::memory_order_acquire) != 0 ||
++              now_ns - gpu_last_completion_ns.load(std::memory_order_acquire) <
++                  interval_ns) {
++            continue;
++          }
+           auto pool = new_scoped_memory_pool();
+           // macOS can drop residency after GPU idle despite a standing request.
+           for (auto& s : sets_) {
+@@ -180,6 +207,7 @@ void ResidencySets::insert(MTL::Allocation* buf) {
      assert(false && "allocation is already tracked");
      return;
    }
@@ -98,7 +159,7 @@ index 01a1b6fb4..24ea9e022 100644
    // Stay within the wired limit. The excess is tracked but left out of any
    // set, and is added to one by resize() if the limit is raised later.
    if (total_wired_ + bytes > capacity_) {
-@@ -204,6 +215,7 @@ void ResidencySets::erase(MTL::Allocation* buf) {
+@@ -204,6 +232,7 @@ void ResidencySets::erase(MTL::Allocation* buf) {
      remove_from_set_locked(buf, it->second);
      sets_[idx].set->commit();
    }
@@ -106,7 +167,7 @@ index 01a1b6fb4..24ea9e022 100644
    buf_to_set_.erase(it);
  }
  
-@@ -212,7 +224,9 @@ void ResidencySets::resize(size_t size) {
+@@ -212,7 +241,9 @@ void ResidencySets::resize(size_t size) {
      return;
    }
    std::lock_guard<std::mutex> lk(mtx_);
@@ -117,7 +178,7 @@ index 01a1b6fb4..24ea9e022 100644
      return;
    }
    capacity_ = size;
-@@ -272,3 +286,23 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
+@@ -272,3 +303,23 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
  }
  
  } // namespace mlx::core::metal
@@ -142,10 +203,24 @@ index 01a1b6fb4..24ea9e022 100644
 +  }
 +}
 diff --git a/mlx/backend/metal/resident.h b/mlx/backend/metal/resident.h
-index df2fe3352..0418fbe7d 100644
+index df2fe3352..9de97d2ac 100644
 --- a/mlx/backend/metal/resident.h
 +++ b/mlx/backend/metal/resident.h
-@@ -58,6 +58,17 @@ class ResidencySets {
+@@ -15,6 +15,13 @@
+ 
+ namespace mlx::core::metal {
+ 
++// mlx-serve: command buffers committed and not yet completed, and the steady
++// time of the last completion (ns). The residency refresh re-requests only
++// after the GPU has been idle for a whole interval: a refresh under in-flight
++// steps re-requests residency on every one and stalls them.
++extern std::atomic<uint64_t> gpu_in_flight;
++extern std::atomic<uint64_t> gpu_last_completion_ns;
++
+ // Keeps allocations GPU-resident, up to the wired limit set by
+ // `set_wired_limit` (0 by default, i.e. nothing is wired unless asked for).
+ //
+@@ -58,6 +65,17 @@ class ResidencySets {
    size_t num_sets() const {
      return num_sets_.load(std::memory_order_acquire);
    }
@@ -163,7 +238,7 @@ index df2fe3352..0418fbe7d 100644
  
    // Testing only: sets the per-set cap for subsequent inserts, bypassing the
    // size floor so tests can reach the multi-set paths cheaply. 0 selects the
-@@ -111,6 +122,10 @@ class ResidencySets {
+@@ -111,6 +129,10 @@ class ResidencySets {
    size_t max_bytes_per_set_{0};
    size_t capacity_{0};
    size_t total_wired_{0};

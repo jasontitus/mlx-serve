@@ -980,8 +980,8 @@ pub fn check(ret: c_int) !void {
 // outside every set is paged back in on use, which only prefill time shows. A
 // no-copy wrap is tracked and wired for its whole life, an apply at an unchanged
 // limit still wires what fits, and on macOS MLX re-requests the sets' residency
-// every 1000 ms unless MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0, which the
-// report warns (patches/mlx-metal-wire-user-buffers.patch).
+// every 1000 ms while the GPU is idle unless MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0,
+// which the report warns (patches/mlx-metal-wire-user-buffers.patch).
 
 pub const WiredMode = enum {
     off, // wire nothing (MLX default behavior)
